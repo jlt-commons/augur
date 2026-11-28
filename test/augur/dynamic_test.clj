@@ -982,3 +982,25 @@
         sq (delayed-stream-joint (d/averaged (two-models) {:forget 0.995 :evidence-at :sequential}) 3)]
     (is (> (:base (d/weights joint)) 0.99) (d/weights joint))
     (is (> (:b (d/weights sq)) 0.9) (d/weights sq))))
+
+(deftest a-row-without-evidence-teaches-the-models-but-not-the-weights
+  ;; :evidence false on a row: the models learn it, the averaging does not
+  ;; score it (a row issued before its forecast was informed)
+  (let [g (m/rng 9)
+        models {:first (d/logistic {:mean [0 0] :var [4 4] :discount 0.98 :inputs [0 1]})
+                :none (d/logistic {:mean [0] :var [4] :discount 0.98 :inputs [0]})}
+        period (vec (rows g 60 [-1.0 2.0 0.0]))
+        quiet (mapv #(assoc % :evidence false) period)]
+    (doseq [opts [{:forget 0.95} {:forget 0.95 :weighting {:rule :evidence :base :none :scale 1.0 :parents {}}}]]
+      ;; a period learned first: before it every model issues the same p
+      (let [avg (d/step (d/averaged models opts) (vec (rows g 60 [-1.0 2.0 0.0])))
+            learned (d/step avg period)
+            unscored (d/step avg quiet)
+            none (d/step avg [])]
+        (testing (str opts)
+          (is (not= (d/weights learned) (d/weights avg)) "a scored row moves the weights")
+          (is (= (d/weights unscored) (d/weights none)) "an unscored row does not")
+          (is (= (mapv vec (map :m (vals (:models unscored)))) (mapv vec (map :m (vals (:models learned)))))
+              "the models learn it all the same"))))
+    (is (every? zero? (vals (d/evidence (d/averaged models {:forget 0.95 :evidence-at :issue})
+                                        (mapv #(assoc % :issued {:first {:f 0.0 :q 0.0} :none {:f 0.0 :q 0.0}}) quiet)))))))

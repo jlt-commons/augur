@@ -997,15 +997,25 @@
     (sequential-score mdl rows)
     (log-score mdl rows)))
 
+(defn- scored
+  "The rows the averaging scores: all but those with :evidence false (a row
+  the models learn but the weights do not count, such as one issued before
+  its forecast was informed)."
+  [rows]
+  (filterv #(not (false? (:evidence %))) rows))
+
 (defn evidence
   "Each averaged model's evidence from `rows` before it learns them, {name
   log probability}: the log score of each row by the predictive the model
   issued for it (:evidence-at :issue), else by its state now (a linear
   model's sequentially, each row given the ones before it, and under
   :evidence-at :sequential every model's). What the averaging weighs the
-  models by."
+  models by. A row with :evidence false is not scored."
   [{:keys [models kind] :as avg} rows]
+  (let [rows (scored rows)]
   (cond
+    (empty? rows)
+    (zipmap (keys models) (repeat 0.0))
     (= :issue-joint (:evidence-at avg))
     (joint-evidence avg rows)
     (issue? avg)
@@ -1019,7 +1029,7 @@
     (into {} (for [[k mdl] models]
                [k (if (= :linear (:type mdl))
                     (let [[mm c] (discounted mdl)] (second (linear-step mdl mm c rows)))
-                    (learn-score avg mdl rows))]))))
+                    (learn-score avg mdl rows))])))))
 
 
 
@@ -1112,9 +1122,10 @@
     [gains (assoc (update-vals pos #(/ % z)) base (/ (double scale) z))]))
 
 (defn- step-evidence [{:keys [models forget weighting ev n] :as avg} rows]
-  (let [ll (if (issue? avg) (evidence avg rows) (into {} (for [[k mdl] models] [k (learn-score avg mdl rows)])))
+  (let [sr (scored rows)
+        ll (if (or (issue? avg) (empty? sr)) (evidence avg sr) (into {} (for [[k mdl] models] [k (learn-score avg mdl sr)])))
         ev (into {} (for [[k e] ev] [k (+ (* forget (double e)) (double (ll k)))]))
-        n (+ (* forget (double n)) (reduce + 0.0 (map #(double (or (:w %) 1.0)) rows)))
+        n (+ (* forget (double n)) (reduce + 0.0 (map #(double (or (:w %) 1.0)) sr)))
         [gains w] (evidence-weights ev n weighting)]
     (assoc avg :ev ev :n n :gains gains :w w
            :models (into {} (for [[k mdl] models] [k (step mdl rows)])))))
@@ -1153,12 +1164,13 @@
         ;; each model's evidence: how likely it made the period's outcomes
         ;; a linear model's is exact and sequential: each row given the
         ;; ones before it (its step computes it)
-        stepped (if (issue? avg)
-                  (into {} (for [[k e] (evidence avg rows)] [k [nil e]]))
+        sr (scored rows)
+        stepped (if (or (issue? avg) (empty? sr))
+                  (into {} (for [[k e] (evidence avg sr)] [k [nil e]]))
                   (into {} (for [[k mdl] models]
                              [k (if (= :linear (:type mdl))
-                                  (let [[mm c] (discounted mdl)] (linear-step mdl mm c rows))
-                                  [nil (learn-score avg mdl rows)])])))
+                                  (let [[mm c] (discounted mdl)] (linear-step mdl mm c sr))
+                                  [nil (learn-score avg mdl sr)])])))
         power (if (= :temper (:rule (:weighting avg))) (:power (:weighting avg)) 1.0)
         ll (update-vals stepped #(* power (second %)))
         top (apply max (vals ll))
@@ -1172,7 +1184,8 @@
         z 1.0]
     (assoc avg
            :w (update-vals post #(/ % z))
-           :models (into {} (for [[k mdl] models] [k (or (first (stepped k)) (step mdl rows))])))))
+           ;; a linear model's state from its scoring, when every row was scored
+           :models (into {} (for [[k mdl] models] [k (or (when (= (count sr) (count rows)) (first (stepped k))) (step mdl rows))])))))
 
 (defn couple
   "Two models of one layout learning from each other's experience: each
