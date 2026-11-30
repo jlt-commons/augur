@@ -1004,3 +1004,29 @@
               "the models learn it all the same"))))
     (is (every? zero? (vals (d/evidence (d/averaged models {:forget 0.95 :evidence-at :issue})
                                         (mapv #(assoc % :issued {:first {:f 0.0 :q 0.0} :none {:f 0.0 :q 0.0}}) quiet)))))))
+
+(deftest a-row-not-learned-moves-the-weights-but-not-the-models
+  ;; :learn false on a row: the averaging scores it, the models do not
+  ;; learn it (a row whose outcome should judge the models but not fit them)
+  (let [g (m/rng 11)
+        models {:first (d/logistic {:mean [0 0] :var [4 4] :discount 0.98 :inputs [0 1]})
+                :none (d/logistic {:mean [0] :var [4] :discount 0.98 :inputs [0]})}
+        period (vec (rows g 60 [-1.0 2.0 0.0]))
+        held (mapv #(assoc % :learn false) period)]
+    (doseq [opts [{:forget 0.95} {:forget 0.95 :weighting {:rule :evidence :base :none :scale 1.0 :parents {}}}]]
+      (let [avg (d/step (d/averaged models opts) (vec (rows g 60 [-1.0 2.0 0.0])))
+            learned (d/step avg period)
+            not-learned (d/step avg held)
+            none (d/step avg [])]
+        (testing (str opts)
+          (is (= (d/weights not-learned) (d/weights learned)) "the weights score it as any row")
+          (is (= (mapv vec (map :m (vals (:models not-learned)))) (mapv vec (map :m (vals (:models none)))))
+              "the models only discount, as over an empty period")
+          (is (not= (mapv vec (map :m (vals (:models learned)))) (mapv vec (map :m (vals (:models none)))))))))
+    (testing "a single model learns nothing from it"
+      (let [mdl (:first models)]
+        (is (= (vec (:m (d/step mdl held))) (vec (:m (d/step mdl [])))))))
+    (testing "a linear model too"
+      (let [lin (d/linear {:mean [0 0] :var [4 4] :discount 0.98 :inputs [0 1]})
+            rs [{:x [1.0 0.5] :y 1.0 :learn false}]]
+        (is (= (vec (:m (d/step lin rs))) (vec (:m (d/step lin [])))))))))

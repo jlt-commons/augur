@@ -512,6 +512,12 @@
                                                                     (sequential? mean) (assoc :load (:load r))))
                                                  mean var)))))))
 
+(defn- learned
+  "The rows the models learn: all but those with :learn false (a row the
+  averaging scores for the weights but no model fits)."
+  [rows]
+  (if (some #(false? (:learn %)) rows) (filterv #(not (false? (:learn %))) rows) rows))
+
 (defn step
   "The state after a period: discounted, then updated with each of `rows`.
   A row's :shared [id mean var] is a term common to every row of the
@@ -521,11 +527,13 @@
   and var a d x d matrix the term has d dimensions and each row adds its
   :load (d numbers) times it: a common shock and a slope on each row's
   exposure, with loads [1 e], so an exposure-weighted input is taught
-  about one observation a period too."
+  about one observation a period too. A row with :learn false is not
+  learned (an averaging still scores it for the weights)."
   [state rows]
   (if (= :averaged (:type state))
     (step-averaged state rows)
-    (let [{:keys [type k gshrink]} state
+    (let [rows (learned rows)
+          {:keys [type k gshrink]} state
           [mm c] (discounted state)
           scales (when gshrink (shrink-groups! mm c (long k) gshrink))
           state (cond-> state gshrink (assoc :scales scales))]
@@ -1184,8 +1192,8 @@
         z 1.0]
     (assoc avg
            :w (update-vals post #(/ % z))
-           ;; a linear model's state from its scoring, when every row was scored
-           :models (into {} (for [[k mdl] models] [k (or (when (= (count sr) (count rows)) (first (stepped k))) (step mdl rows))])))))
+           ;; a linear model's state from its scoring, when every row was scored and learned
+           :models (into {} (for [[k mdl] models] [k (or (when (and (= (count sr) (count rows)) (= (count (learned rows)) (count rows))) (first (stepped k))) (step mdl rows))])))))
 
 (defn couple
   "Two models of one layout learning from each other's experience: each
