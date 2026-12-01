@@ -19,6 +19,21 @@
   (doseq [p [1e-10 0.001 0.3 0.5 0.975 0.999999]]
     (is (close? p (sp/phi (sp/phi-inv p)) (* 1e-13 (max p 1e-3))) p)))
 
+(deftest normal-limits
+  ;; the cdf at the infinities and the quantile at its open endpoints are
+  ;; the standard normal's own limits, not a NaN out of an incomplete gamma
+  ;; or a Halley step fed an infinite argument
+  (is (= 0.0 (sp/phi Double/NEGATIVE_INFINITY)))
+  (is (= 1.0 (sp/phi Double/POSITIVE_INFINITY)))
+  (is (= 1.0 (sp/phi-sf Double/NEGATIVE_INFINITY)))
+  (is (= 0.0 (sp/phi-sf Double/POSITIVE_INFINITY)))
+  (is (= Double/NEGATIVE_INFINITY (sp/phi-inv 0.0)))
+  (is (= Double/POSITIVE_INFINITY (sp/phi-inv 1.0)))
+  (testing "a NaN and a probability outside [0, 1] stay undefined"
+    (is (Double/isNaN (double (sp/phi Double/NaN))))
+    (is (Double/isNaN (double (sp/phi-inv -0.1))))
+    (is (Double/isNaN (double (sp/phi-inv 1.1))))))
+
 (deftest the-regularized-incomplete-beta
   (is (close? 0.5248 (sp/beta-inc 2 3 0.4) 1e-12) "a closed form: I_0.4(2,3)")
   (is (close? 0.5 (sp/beta-inc 0.5 0.5 0.5) 1e-12) "symmetric at the middle")

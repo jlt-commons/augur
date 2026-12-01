@@ -1028,7 +1028,6 @@
     (doseq [opts [{:forget 0.95}
                   {:forget 0.95 :weighting {:rule :temper :power 0.1}}
                   {:forget 0.95 :weighting {:rule :evidence :base :none :scale 1.0 :parents {}}}
-                  {:forget 0.95 :weighting {:rule :temper :power 0.1}}
                   {:forget 0.95 :weighting {:rule :stack :rate 0.05 :floor 0.02}}
                   {:forget 0.95 :weighting {:rule :synth :discount 0.99 :var 1.0}}]]
       (let [avg (d/step (d/averaged models opts) (vec (rows g 60 [-1.0 2.0 0.0])))
@@ -1213,7 +1212,7 @@
   (letfn [(ok? [st]
         (and (vector? (:m st)) (= (count (:m st)) (:k st)) (every? number? (:m st))
              (vector? (:c st)) (= (count (:c st)) (* (:k st) (:k st))) (every? number? (:c st))
-             (or (nil? (:sv st)) (and (vector? (:sv st)) (= (count (:sv st)) (:k st))))))]
+             (or (nil? (:sv st)) (and (vector? (:sv st)) (= (count (:sv st)) (:k st)) (every? number? (:sv st))))))]
 (cond
   (:models x) (and (every? ok? (vals (:models x))) (or (nil? (:synth x)) (ok? (:synth x))))
   (:type x) (ok? x)

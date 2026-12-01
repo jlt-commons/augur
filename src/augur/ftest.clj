@@ -172,16 +172,23 @@
 
 (defn christoffersen
   "Christoffersen's test that interval misses (a 0/1 sequence) come
-  independently, not in clusters: {:stat :p}."
+  independently, not in clusters: {:stat :p}. A sequence with no 0 -> 1
+  pair (or no 1 -> 0 pair, or fewer than two observations) leaves a
+  transition rate undefined: it is taken as 0 there, where the counts it
+  would weight are zero anyway (xlogy), so the statistic is 0 and the
+  p-value 1 rather than a division by zero."
   [hits]
   (let [pairs (frequencies (map vector hits (rest hits)))
         c (fn [a b] (double (get pairs [a b] 0)))
+        rate (fn [num den] (if (pos? den) (/ num den) 0.0))
         n00 (c 0 0) n01 (c 0 1) n10 (c 1 0) n11 (c 1 1)
-        p01 (/ n01 (+ n00 n01)) p11 (if (pos? (+ n10 n11)) (/ n11 (+ n10 n11)) 0.0)
-        p (/ (+ n01 n11) (+ n00 n01 n10 n11))
+        p01 (rate n01 (+ n00 n01)) p11 (rate n11 (+ n10 n11))
+        p (rate (+ n01 n11) (+ n00 n01 n10 n11))
         l0 (+ (xlogy (+ n00 n10) (- 1.0 p)) (xlogy (+ n01 n11) p))
         l1 (+ (xlogy n00 (- 1.0 p01)) (xlogy n01 p01) (xlogy n10 (- 1.0 p11)) (xlogy n11 p11))
-        lr (* -2.0 (- l0 l1))]
+        ;; 2 (l1 - l0), not -2 (l0 - l1): the same bits for every value, and
+        ;; +0.0 rather than -0.0 where the two likelihoods coincide
+        lr (* 2.0 (- l1 l0))]
     {:stat lr :p (chi2-sf lr 1)}))
 
 (defn berkowitz

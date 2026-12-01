@@ -84,12 +84,34 @@
   (let [{:keys [stat p]} (fs/christoffersen [0 0 1 0 0 0 1 1 0 0 0 0 1 0 0 0 0 0 1 0 0 1 0 0 0 0 0 0 1 0])]
     (is (close? 0.5310044432812475 stat))
     (is (close? 0.4661848765790597 p)))
+  ;; alternating: n01 = 3, n10 = 2, no stays, so both transition
+  ;; probabilities are 1 and the first-order model fits perfectly while the
+  ;; pooled one gives p = 3/5: LR = -2 (2 ln 0.4 + 3 ln 0.6)
+  (let [{:keys [stat p]} (fs/christoffersen [0 1 0 1 0 1])]
+    (is (close? 6.730116670092564 stat))
+    (is (close? 0.0094798399 p)))
   (testing "Berkowitz: uniform PITs pass, a biased and too-narrow forecast fails"
     (let [g (m/rng 5)
           u (repeatedly 400 #(m/next-double! g))
           z (repeatedly 400 #(+ 0.4 (* 1.5 (m/normal! g))))]
       (is (> (:p (fs/berkowitz u)) 0.05))
       (is (< (:p (fs/berkowitz (map m/normal-cdf z))) 0.001)))))
+
+(deftest christoffersen-degenerate-sequences
+  ;; without a 0 -> 1 pair, or without a 1 -> 0 pair, one transition
+  ;; probability has no denominator, and with fewer than two observations
+  ;; the pooled rate has none: each must give a finite statistic of 0 and a
+  ;; p-value of 1 rather than divide by zero, which is also the right
+  ;; answer, since a sequence that cannot stay or switch in one direction
+  ;; carries no evidence against independence (both likelihoods are 1).
+  (doseq [hits [[] [0] [1] [0 0 0 0 0] [1 1 1 1 1] [0 1] [1 0]]]
+    (let [{:keys [stat p]} (fs/christoffersen hits)]
+      (is (Double/isFinite (double stat)) (pr-str hits))
+      (is (zero? stat) (pr-str hits))
+      (is (== (Double/doubleToLongBits (double stat)) (Double/doubleToLongBits 0.0)) (pr-str hits))
+      (is (Double/isFinite (double p)) (pr-str hits))
+      (is (<= 0.0 (double p) 1.0) (pr-str hits))
+      (is (= 1.0 p) (pr-str hits)))))
 
 (deftest superior-predictive-ability
   (let [g (m/rng 11)

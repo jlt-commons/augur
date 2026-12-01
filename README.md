@@ -79,15 +79,26 @@ out as its own library.
   limits and tolerances have built-in values.
 - **State is EDN.** Posteriors, ledgers, calibration tables, change-point
   detectors, tree models and stored coefficients (`augur.logit/->state`)
-  round-trip through `pr-str` and `clojure.edn/read-string`. Primitive
-  arrays appear only inside computations and as the return of fits meant
-  for immediate use.
+  round-trip through `pr-str` and `clojure.edn/read-string`. A dynamic
+  model's state is too: `:m` a vector of k numbers, `:c` a flat
+  row-major vector of k*k (the variances on its diagonal, entry i*k + j
+  the row i, column j covariance) and `:sv`, when there is one, a vector
+  of k. An earlier revision kept these as primitive arrays of the same
+  layout, which do not round-trip: a state stored then is read back by
+  applying `vec` to each of the three, with nothing relaid out.
+  Primitive arrays appear only inside computations and as the return of
+  fits meant for immediate use.
 - **Bounded state.** What grows with use has a cap from the caller, and what
   falls off is folded into decayed counts. A ledger's caps (`:max-open`,
   `:max-rows`, `:max-keys`) go to `ledger/empty`. A calibration table
   learned standalone is bounded by `augur.calibrate/learn`'s `:max-keys`, a
   positive integer required on every call: a batch whose new keys would
-  exceed it throws instead of folding a key's history away.
+  exceed it throws instead of folding a key's history away. The check is
+  against the keys the table already holds plus the batch's new ones,
+  before anything is decayed or added, so a table holding more keys than
+  the cap it is given throws on every call, an empty batch included:
+  lowering `:max-keys` does not trim a table, it only refuses one, so a
+  lower cap goes with a fresh table (`nil`).
   `augur.calibrate/defaults` carries no cap, so a standalone caller adds
   its own, `(assoc cal/defaults :max-keys 200)`; a ledger supplies
   `:max-keys 1` to the single-key table it keeps per key, so its

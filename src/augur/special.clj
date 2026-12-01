@@ -63,25 +63,40 @@
 
 (defn phi
   "The standard normal cdf, exact to double precision: through the
-  incomplete gamma, Φ(x) = (1 ± P(1/2, x²/2)) / 2."
+  incomplete gamma, Φ(x) = (1 ± P(1/2, x²/2)) / 2. The limits at ±∞ are
+  returned before the incomplete gamma, whose infinite argument is NaN;
+  a NaN argument stays NaN."
   ^double [^double x]
-  (let [p (gamma-p 0.5 (/ (* x x) 2.0))]
-    (if (neg? x) (* 0.5 (- 1.0 p)) (* 0.5 (+ 1.0 p)))))
+  (cond
+    (Double/isNaN x) Double/NaN
+    (Double/isInfinite x) (if (pos? x) 1.0 0.0)
+    :else (let [p (gamma-p 0.5 (/ (* x x) 2.0))]
+            (if (neg? x) (* 0.5 (- 1.0 p)) (* 0.5 (+ 1.0 p))))))
 
 (defn phi-sf
-  "1 - Φ(x), without cancellation in the upper tail."
+  "1 - Φ(x), without cancellation in the upper tail. The limits at ±∞ are
+  returned first (1 at -∞, 0 at +∞); a NaN argument stays NaN."
   ^double [^double x]
-  (if (pos? x)
-    (* 0.5 (gamma-q 0.5 (/ (* x x) 2.0)))
-    (- 1.0 (phi x))))
+  (cond
+    (Double/isNaN x) Double/NaN
+    (Double/isInfinite x) (if (pos? x) 0.0 1.0)
+    (pos? x) (* 0.5 (gamma-q 0.5 (/ (* x x) 2.0)))
+    :else (- 1.0 (phi x))))
 
 (defn phi-inv
-  "The standard normal quantile: Acklam's approximation and one Halley step."
+  "The standard normal quantile: Acklam's approximation and one Halley step.
+  The limits at 0 and 1 are ±∞, returned before either, as both are
+  undefined at the endpoints; a NaN, or a probability outside [0, 1],
+  stays undefined (NaN), as in scipy."
   ^double [^double p]
-  (let [x (m/normal-quantile p)
-        e (- (phi x) p)
-        u (* e (Math/sqrt (* 2.0 Math/PI)) (Math/exp (/ (* x x) 2.0)))]
-    (- x (/ u (+ 1.0 (/ (* x u) 2.0))))))
+  (cond
+    (zero? p) Double/NEGATIVE_INFINITY
+    (== p 1.0) Double/POSITIVE_INFINITY
+    (or (Double/isNaN p) (< p 0.0) (> p 1.0)) Double/NaN
+    :else (let [x (m/normal-quantile p)
+                e (- (phi x) p)
+                u (* e (Math/sqrt (* 2.0 Math/PI)) (Math/exp (/ (* x x) 2.0)))]
+            (- x (/ u (+ 1.0 (/ (* x u) 2.0)))))))
 
 (defn- beta-cf
   "The continued fraction of the regularized incomplete beta (NR 6.4)."
