@@ -3,10 +3,22 @@
             [clojure.edn]
             [clojure.test :refer [deftest is testing]]))
 
+;; standalone learning is bounded by a cap the caller chooses: cal/defaults
+;; carries none, so these tests say :max-keys 2 themselves
+(def opts (assoc cal/defaults :max-keys 2))
+
+(defn- thrown-by
+  "The exception (f) throws, as {:message :data}; nil if it returns a value."
+  [f]
+  (try (f) nil (catch Exception e {:message (ex-message e) :data (ex-data e)})))
+
+(defn- close? [expected actual tol]
+  (< (Math/abs (- (double expected) (double actual))) tol))
+
 (deftest overconfidence-is-learned-away
   ;; forecasts of 0.9 that come true half the time
   (let [outcomes (for [i (range 200)] {:key :violence :p 0.9 :outcome (even? i)})
-        c (cal/learn {} outcomes cal/defaults)]
+        c (cal/learn {} outcomes opts)]
     (is (< 0.45 (cal/calibrate c :violence 0.9 cal/defaults) 0.55))
     (is (= 0.3 (cal/calibrate c :protest 0.3 cal/defaults)) "an unseen channel passes through")
     (is (= 0.03 (cal/calibrate c :violence 0.03 cal/defaults)) "an empty bin keeps the raw value")))
@@ -23,7 +35,7 @@
   ;; the calibrated map may not rank the higher forecast lower
   (let [outcomes (concat (for [i (range 100)] {:key :violence :p 0.45 :outcome (< (mod i 10) 6)})
                          (for [i (range 100)] {:key :violence :p 0.65 :outcome (< (mod i 10) 3)}))
-        c (cal/learn {} outcomes cal/defaults)]
+        c (cal/learn {} outcomes opts)]
     (is (<= (cal/calibrate c :violence 0.45 cal/defaults) (cal/calibrate c :violence 0.65 cal/defaults)))
     (is (< 0.35 (cal/calibrate c :violence 0.45 cal/defaults) 0.5) "the two pooled")))
 
@@ -68,8 +80,58 @@
 
 (deftest the-table-is-edn-and-forgets
   (let [o (fn [p y] {:key [:gate :x] :p p :outcome y})
-        c (cal/learn nil [(o 0.3 true) (o 0.3 false)] cal/defaults)
-        c2 (cal/learn c [] cal/defaults)]
+        c (cal/learn nil [(o 0.3 true) (o 0.3 false)] opts)
+        c2 (cal/learn c [] opts)]
     (is (= c (clojure.edn/read-string (pr-str c))))
     (is (= 2.0 (reduce + (get-in c [[:gate :x] :n]))))
     (is (< (Math/abs (- 1.8 (reduce + (get-in c2 [[:gate :x] :n])))) 1e-12) "a batch discounts the old counts by :forget")))
+
+(deftest learning-needs-a-positive-integer-cap
+  (testing "cal/defaults carries no cap: the bound is the caller's"
+    (is (not (contains? cal/defaults :max-keys))))
+  (testing "a missing cap throws, and names it"
+    (doseq [o [cal/defaults (dissoc opts :max-keys) nil]]
+      (let [{:keys [message data]} (thrown-by #(cal/learn {} [] o))]
+        (is (re-find #":max-keys" (str message)) (pr-str o))
+        (is (= {:max-keys (get o :max-keys)} data) (pr-str o)))))
+  (testing "a cap that is not a positive integer throws"
+    (doseq [bad [0 -1 1.5 2.0 "2" true]]
+      (is (= {:max-keys bad} (:data (thrown-by #(cal/learn {} [] (assoc opts :max-keys bad))))) (pr-str bad))))
+  (testing "the cap is checked on every call, a batch of one or none"
+    (is (some? (thrown-by #(cal/learn {} [{:key :a :p 0.3 :outcome true}] (dissoc opts :max-keys)))))
+    (is (some? (thrown-by #(cal/learn {:a {}} [] (dissoc opts :max-keys)))))))
+
+(deftest learning-is-bounded-by-the-cap
+  (let [o (fn [k p y] {:key k :p p :outcome y})
+        full (cal/learn {} [(o :a 0.3 true) (o :b 0.7 false)] opts)]
+    (testing "a table may hold exactly :max-keys keys"
+      (is (= #{:a :b} (set (keys full))))
+      (is (= 1.0 (get-in full [:a :n 5])) "one forecast of 0.3, in the bin ending 0.3")
+      (is (= 1.0 (get-in full [:b :n 9])) "one forecast of 0.7, in the bin ending 0.7")
+      (is (= 0.0 (get-in full [:b :pos 9])) "and it did not come true"))
+    (testing "an empty batch at the cap only decays: no key is lost"
+      (let [decayed (cal/learn full [] opts)]
+        (is (= #{:a :b} (set (keys decayed))))
+        (is (close? 0.9 (get-in decayed [:a :n 5]) 1e-12)) "the count discounted by :forget once"))
+    (testing "a full table keeps learning the keys it has"
+      (let [again (cal/learn full [(o :a 0.3 false) (o :b 0.7 true) (o :a 0.3 true)] opts)]
+        (is (= #{:a :b} (set (keys again))))
+        (is (close? 2.9 (get-in again [:a :n 5]) 1e-12)) "decayed once, then two more"
+        (is (close? 1.9 (get-in again [:a :pos 5]) 1e-12)) "the first came true, then one of two"
+        (is (close? 1.9 (get-in again [:b :n 9]) 1e-12))
+        (is (close? 1.0 (get-in again [:b :pos 9]) 1e-12)) "decayed nothing, then one came true"))
+    (testing "one key too many throws, and folds nothing away"
+      (let [{:keys [message data]} (thrown-by #(cal/learn full [(o :a 0.3 true) (o :c 0.9 true)] opts))]
+        (is (= {:max-keys 2 :keys 3} data))
+        (is (re-find #":c" (str message)) "the message names the new key"))
+      (testing "and the table it was given is as it was"
+        (is (= #{:a :b} (set (keys full))))
+        (is (= 1.0 (get-in full [:a :n 5])))))
+    (testing "a batch of new keys alone may exceed the cap"
+      (let [{:keys [data]} (thrown-by #(cal/learn {} [(o :a 0.3 true) (o :b 0.7 true) (o :c 0.9 true)] opts))]
+        (is (= {:max-keys 2 :keys 3} data))))
+    (testing "a table already over a lowered cap throws too, even on an empty batch"
+      (is (= {:max-keys 1 :keys 2} (:data (thrown-by #(cal/learn full [] (assoc opts :max-keys 1)))))))
+    (testing "an empty batch under a cap of 1 is fine"
+      (is (= {} (cal/learn nil [] (assoc opts :max-keys 1)))))))
+

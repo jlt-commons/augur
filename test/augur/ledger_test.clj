@@ -176,3 +176,16 @@
     (is (= L (clojure.edn/read-string (pr-str L))))
     (is (= {:n 0.0 :brier nil :log nil :skill {} :reliability [] :open 0 :expired 0} (ledger/record nil k))
         "nil reads as an empty ledger")))
+
+(deftest the-ledger-bounds-its-own-calibration-call
+  ;; each resolution is learned as a batch of one under one key, so the
+  ;; ledger supplies that call's :max-keys itself: :calibration carries none,
+  ;; and a stray one there is not what bounds the ledger's table
+  (let [calibrated (fn [calibration]
+                     (-> (run (ledger/empty (assoc opts :calibration calibration)) [[0.9 true] [0.9 false]])
+                         (ledger/calibrated k 0.9)))]
+    (is (not (contains? (:calibration opts) :max-keys)) "the ledger's callers never gave a cap")
+    (is (close? (/ 10.0 12.0) (calibrated (assoc cal/defaults :forget 1.0)) 1e-12)
+        "one hit of two at 0.9, shrunk by 10: (1 + 10 x 0.9) / (2 + 10)")
+    (is (close? (/ 10.0 12.0) (calibrated (assoc cal/defaults :forget 1.0 :max-keys 0)) 1e-12)
+        "a cap in :calibration is not the one the ledger learns under")))

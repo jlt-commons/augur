@@ -25,7 +25,8 @@
     :forget       the discount of a key's sums at each of its resolutions
     :calibration  `augur.calibrate` options (:edges :shrink :forget); each
                   resolution is learned as a batch of one, so its :forget
-                  applies per resolution of the key"
+                  applies per resolution of the key, under the :max-keys 1
+                  the ledger supplies for the key's own table"
   (:refer-clojure :exclude [empty keys resolve])
   (:require [augur.calibrate :as cal]))
 
@@ -136,6 +137,8 @@
   (let [L (need-ledger L)]
     (if-let [{:keys [key p bench x] made :at} (get-in L [:open id])]
       (let [{:keys [forget max-rows calibration]} (:opts L)
+            ;; the key's own table holds that one key, whatever :calibration says
+            calibration (assoc calibration :max-keys 1)
             y (boolean outcome)]
         (-> L
             (update :open dissoc id)

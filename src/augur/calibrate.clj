@@ -13,9 +13,11 @@
   forecast.
 
   The options, every one required by the functions that use it:
-    :edges   upper edges of the probability bins, ascending, the last 1.0
-    :shrink  pseudo-observations at the raw probability each bin starts with
-    :forget  the discount applied to old counts each time a batch is learned")
+    :edges     upper edges of the probability bins, ascending, the last 1.0
+    :shrink    pseudo-observations at the raw probability each bin starts with
+    :forget    the discount applied to old counts each time a batch is learned
+    :max-keys  the keys `learn` may hold in a table, a positive integer: a
+               batch whose new keys would take it past that is refused")
 
 (def defaults
   "The values bayesian-news-model uses: for reference, not applied."
@@ -84,20 +86,32 @@
 (defn learn
   "Table `cal` (nil for none) updated with a batch of resolved forecasts
   {:key :p :outcome}: the old counts discounted by :forget once, then the
-  batch added."
-  [cal outcomes {:keys [edges forget]}]
-  (let [nb (count edges)
-        empty-bins {:pos (vec (repeat nb 0.0)) :n (vec (repeat nb 0.0))}
-        decayed (into {} (for [[k b] cal]
-                           [k {:pos (mapv #(* forget %) (:pos b))
-                               :n (mapv #(* forget %) (:n b))}]))]
-    (reduce (fn [cal {:keys [key p outcome]}]
-              (let [i (bin-of edges p)]
-                (-> cal
-                    (update key #(or % empty-bins))
-                    (update-in [key :n i] + 1.0)
-                    (update-in [key :pos i] + (if outcome 1.0 0.0)))))
-            decayed outcomes)))
+  batch added. The table holds at most :max-keys keys: a batch whose new
+  keys would take it past that throws before anything is changed, so no
+  key's history is folded away. Only the batch's keys are read before they
+  are counted, so the check costs no more than the keys."
+  [cal outcomes {:keys [edges forget max-keys]}]
+  (when-not (and (int? max-keys) (pos? max-keys))
+    (throw (ex-info (str "augur.calibrate/learn needs a positive integer :max-keys, the keys the table may hold; got " (pr-str max-keys))
+                    {:max-keys max-keys})))
+  (let [new-keys (remove #(contains? cal %) (distinct (map :key outcomes)))
+        total (+ (count cal) (count new-keys))]
+    (when (> total max-keys)
+      (throw (ex-info (str "augur.calibrate/learn: " total " keys would exceed :max-keys " max-keys
+                           (when (seq new-keys) (str "; new " (pr-str (vec new-keys)))))
+                      {:max-keys max-keys :keys total})))
+    (let [nb (count edges)
+          empty-bins {:pos (vec (repeat nb 0.0)) :n (vec (repeat nb 0.0))}
+          decayed (into {} (for [[k b] cal]
+                             [k {:pos (mapv #(* forget %) (:pos b))
+                                 :n (mapv #(* forget %) (:n b))}]))]
+      (reduce (fn [cal {:keys [key p outcome]}]
+                (let [i (bin-of edges p)]
+                  (-> cal
+                      (update key #(or % empty-bins))
+                      (update-in [key :n i] + 1.0)
+                      (update-in [key :pos i] + (if outcome 1.0 0.0)))))
+              decayed outcomes))))
 
 (defn isotonic-map
   "Recalibration learned from past forecasts ps and their outcomes ys: the

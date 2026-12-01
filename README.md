@@ -49,7 +49,7 @@ out as its own library.
 | `augur.gamma` | Gamma posteriors on a rate per unit of exposure, with the same operations |
 | `augur.layer` | A child's prior from its parent's posterior at a fixed strength, folded over any number of layers, with an explanation of how much is the child's own |
 | `augur.ledger` | Forecasts registered and resolved later: Brier and log scores against benchmarks, decayed per key, recalibration from the key's record, rows for refitting; bounded |
-| `augur.calibrate` | Recalibrating probabilities: an online binned table with forgetting, the isotonic (CORP) map, the logistic map |
+| `augur.calibrate` | Recalibrating probabilities: an online binned table with forgetting, its keys bounded by the caller's `:max-keys`, the isotonic (CORP) map, the logistic map |
 | `augur.logit` | Weighted Bayesian logistic regression: ridge or horseshoe-like shrinkage, with per-row offsets |
 | `augur.hier` | Effects over a tree of units: nested random intercepts with variances by empirical Bayes; a logistic with slopes shared across groups and each group's deviations partially pooled (`grouped-slopes`), and dynamic AR(1) states per node for counts (bottom-up evidence, top-down scaling), each level's persistence and size chosen by one-step-ahead predictive likelihood; window multipliers and the chance of any event in a group under shared states; one shared state filtered online, a period at a time (`states-step`, by Laplace over logistic or Poisson rows, with the period's log marginal), the state a scalar or a vector each row loads on (a common shock and a slope on each row's exposure) |
 | `augur.dynamic` | Dynamic generalized linear models (logistic, Poisson) with discounting and linear-Bayes updates, slopes partially pooled across groups of places (a common slope plus each group's deviation, its prior spread tau), coefficients held out of the discount, groups of coefficients shrunk by their own horseshoe-type scale, the dynamic linear model with its noise learned (Student t), their log predictive scores and predictive moments, dynamic model averaging over them (posterior, tempered or stacked weights, weights ranked by each model's proven increment, or a dynamic synthesis that calibrates the pool; evidence scored at learn time or as each forecast was issued), and coupling of models' coefficients by certainty; a period's rows can share an effect (`:shared`, a common shock, or a vector each row loads on with its `:load`), learned jointly with it and integrated out, so a shock common to many rows counts as one observation in the coefficients and the evidence; evidence can also be scored with each row given the period's rows before it (`:evidence-at :sequential`), so the coefficients' uncertainty is counted once a period, not once per row |
@@ -83,7 +83,15 @@ out as its own library.
   arrays appear only inside computations and as the return of fits meant
   for immediate use.
 - **Bounded state.** What grows with use has a cap from the caller, and what
-  falls off is folded into decayed counts.
+  falls off is folded into decayed counts. A ledger's caps (`:max-open`,
+  `:max-rows`, `:max-keys`) go to `ledger/empty`. A calibration table
+  learned standalone is bounded by `augur.calibrate/learn`'s `:max-keys`, a
+  positive integer required on every call: a batch whose new keys would
+  exceed it throws instead of folding a key's history away.
+  `augur.calibrate/defaults` carries no cap, so a standalone caller adds
+  its own, `(assoc cal/defaults :max-keys 200)`; a ledger supplies
+  `:max-keys 1` to the single-key table it keeps per key, so its
+  `:calibration` needs none.
 - **Missing state is empty.** A nil posterior is the prior given as
   `:prior`; a nil ledger reads as empty.
 - Updating a posterior or a ledger is O(1) in its history. Fitting
