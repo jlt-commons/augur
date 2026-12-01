@@ -37,6 +37,23 @@
     (is (< (Math/abs (- 0.2 (f 0.3))) 1e-12) "between forecasts, the step below")
     (is (< (Math/abs (- 0.2 (f 0.01))) 1e-12) "below the lowest, the lowest step")))
 
+(deftest isotonic-recalibration-pools-identical-forecasts
+  ;; the same forecast seen right once and wrong once is one observation
+  ;; of 0.5, whichever row came first
+  (let [f (cal/isotonic-map [0.5 0.5] [false true])
+        g (cal/isotonic-map [0.5 0.5] [true false])]
+    (is (= 0.5 (f 0.5) (g 0.5))))
+  ;; a tie among distinct forecasts: 0.3 (1 of 2), 0.5 (1 of 2) and 0.7
+  ;; (2 of 2) are monotone as group means, so the fit is the step through
+  ;; them however the tied rows were ordered; row by row, a 0 before a 1
+  ;; at 0.5 would pool the 0.3 group down to a third
+  (let [mk (fn [ys] (cal/isotonic-map [0.3 0.3 0.5 0.5 0.7 0.7] ys))
+        h (mk [true false false true true true])
+        i (mk [true false true false true true])
+        steps [[0.0 0.5] [0.3 0.5] [0.4 0.5] [0.5 0.5] [0.7 1.0] [1.0 1.0]]]
+    (is (= steps (map (fn [p] [p (h p)]) (map first steps))))
+    (is (= steps (map (fn [p] [p (i p)]) (map first steps))))))
+
 (deftest logistic-recalibration
   ;; overconfident forecasts: the truth is half as extreme on the logit scale
   (let [logit #(Math/log (/ % (- 1.0 %)))

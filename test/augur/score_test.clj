@@ -21,6 +21,21 @@
       (is (= 1.0 (score/recall-at-budget (map vector (repeat 0) good ys) 0.25)))
       (is (= 0.0 (score/recall-at-budget (map vector (repeat 0) (reverse good) ys) 0.25))))))
 
+(deftest average-precision-handles-ties-as-one-threshold
+  ;; one positive and one negative at the same score: a threshold that
+  ;; takes the positive takes the negative too, so the recall gained there
+  ;; comes at precision 0.5, whichever row came first
+  (is (= 0.5 (score/avg-precision [0.5 0.5] [true false])
+              (score/avg-precision [0.5 0.5] [false true])))
+  ;; 0.9 right, then three at 0.5 of which one is right: half the recall at
+  ;; precision 1, half at precision 2/4
+  (is (= 0.75 (score/avg-precision [0.9 0.5 0.5 0.5 0.1] [true false true false false])
+              (score/avg-precision [0.9 0.5 0.5 0.5 0.1] [true false false true false])))
+  ;; unique scores are unchanged: the precision at each positive, averaged
+  (is (< (Math/abs (- 5/6 (score/avg-precision [0.9 0.8 0.3 0.1] [true false true false]))) 1e-12))
+  (is (= 1.0 (score/avg-precision [0.9 0.5 0.2] [true true false])))
+  (is (nil? (score/avg-precision [0.5 0.5] [false false])) "no positives: nil"))
+
 (deftest policy-usefulness
   ;; Sarlin (2013): the share of the loss of ignoring the forecast that it saves
   (let [ys [true true false false false false false false false false]]
@@ -109,6 +124,33 @@
     (is (> (score/matched-concordance rows 3) 0.95) "it knows which of the alike will tip")
     (is (< (Math/abs (- 0.5 (score/matched-concordance (map #(assoc % :p-model (:p-bench %)) rows) 3))) 0.1)
         "the benchmark against its own matches is a coin")))
+
+(deftest matched-concordance-shares-tied-cutoff-candidates
+  ;; two non-events equally close to the event on the benchmark, the model
+  ;; ranking the event above one and below the other: the one slot at k=1
+  ;; is split between them rather than going to whichever row came first
+  (let [e {:period 1 :p-bench 0.5 :p-model 0.9 :y true}
+        lo {:period 1 :p-bench 0.4 :p-model 0.8 :y false}
+        hi {:period 1 :p-bench 0.6 :p-model 0.95 :y false}]
+    (is (= 0.5 (score/matched-concordance [e lo hi] 1) (score/matched-concordance [e hi lo] 1)))
+    (is (= 0.5 (score/matched-concordance [e lo hi] 2) (score/matched-concordance [e hi lo] 2))
+        "both within k=2: one win, one loss"))
+  ;; the nearest candidate takes a whole slot and the two tied behind it
+  ;; share the second: 1 and a half wins of 2
+  (let [e {:period 1 :p-bench 0.5 :p-model 0.9 :y true}
+        near {:period 1 :p-bench 0.5 :p-model 0.1 :y false}
+        lo {:period 1 :p-bench 0.4 :p-model 0.8 :y false}
+        hi {:period 1 :p-bench 0.6 :p-model 0.95 :y false}]
+    (is (= 0.75 (score/matched-concordance [near lo hi e] 2) (score/matched-concordance [near hi lo e] 2)))
+    (is (= 1.0 (score/matched-concordance [near lo hi e] 1) (score/matched-concordance [near hi lo e] 1))
+        "k=1: the nearest alone"))
+  ;; distinct distances pick the same candidates whichever way round
+  (let [e {:period 1 :p-bench 0.5 :p-model 0.9 :y true}
+        near {:period 1 :p-bench 0.45 :p-model 0.8 :y false}
+        far {:period 1 :p-bench 0.7 :p-model 0.95 :y false}]
+    (is (= 1.0 (score/matched-concordance [e far near] 1) (score/matched-concordance [e near far] 1)))
+    (is (= 0.5 (score/matched-concordance [e far near] 2) (score/matched-concordance [e near far] 2))))
+  (is (nil? (score/matched-concordance [{:period 1 :p-bench 0.5 :p-model 0.9 :y false}] 1)) "no events: nil"))
 
 (deftest usefulness-matches-every-threshold-tried
   ;; the sweep gives what trying each threshold against every row gives

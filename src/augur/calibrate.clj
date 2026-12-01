@@ -102,11 +102,17 @@
 (defn isotonic-map
   "Recalibration learned from past forecasts ps and their outcomes ys: the
   isotonic fit of outcome on forecast (CORP), as a step function of a new
-  forecast (the step at or below it; the lowest step below the range)."
+  forecast (the step at or below it; the lowest step below the range).
+  Forecasts that are the same are one observation of their outcomes' mean,
+  weighted by how many they are, so the fit does not depend on the order
+  the tied rows came in."
   [ps ys]
-  (let [pairs (sort-by first (map vector ps ys))
-        xs (double-array (map first pairs))
-        fit (double-array (isotonic (map #(if (second %) 1.0 0.0) pairs) (repeat (count pairs) 1.0)))
+  (let [groups (->> (map vector ps ys)
+                    (group-by #(double (first %)))
+                    (sort-by key)
+                    (map (fn [[p g]] [p (count g) (/ (count (filter second g)) (double (count g)))])))
+        xs (double-array (map first groups))
+        fit (double-array (isotonic (map #(nth % 2) groups) (map second groups)))
         n (alength xs)]
     (fn [p]
       ;; the last index with x <= p, by bisection
