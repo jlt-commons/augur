@@ -3,6 +3,7 @@
   Gauss-Legendre for P(A > B)), as samizdat's stats tests pin them."
   (:require [augur.beta :as beta]
             [augur.math :as m]
+            [augur.special :as sp]
             [clojure.edn]
             [clojure.test :refer [deftest is testing]]))
 
@@ -10,6 +11,13 @@
   (and (number? actual) (< (Math/abs (- (double expected) (double actual))) tol)))
 
 (defn- post [k n] (beta/from-counts k n (beta/jeffreys)))
+
+(defn- rel-close?
+  "Relative agreement: |got - want| <= rtol . |want|. Unlike an absolute
+  tolerance this cannot be met by 0 for a tiny positive `want`."
+  [rtol want got]
+  (and (number? got) (Double/isFinite (double got)) (pos? want)
+       (<= (Math/abs (/ (- (double got) (double want)) (double want))) rtol)))
 
 (deftest a-credible-interval-is-honest-at-small-n
   (let [[lo hi] (beta/interval (post 2 3) 0.95)]
@@ -85,13 +93,38 @@
  (let [a (beta/prior 1 1e6) b (beta/prior 5 1)
        p (* 5 (/ 24.0 (reduce * 1.0 (map (fn [k] (+ 1e6 k)) (range 1 6)))))]
    (is (close? p (beta/prob-greater a b) 1e-12))
-   (is (close? (- 1.0 p) (beta/prob-greater b a) 1e-12))))
+   (is (close? (- 1.0 p) (beta/prob-greater b a) 1e-12))
+   ;; An absolute tolerance alone is met by 0, by 1e-20 and by the truth
+   ;; alike: the tiny probability is pinned in relative terms, and must exist.
+   (let [ab (beta/prob-greater a b) ba (beta/prob-greater b a)]
+     (is (and (pos? ab) (Double/isFinite (double ab))) [ab "the 1.2e-28 chance is positive and finite"])
+     (is (rel-close? 1e-6 p ab) [p ab "relative to the closed form"])
+     (is (rel-close? 1e-6 (- 1.0 p) ba) [(- 1.0 p) ba "the complement keeps the lost digit"]))))
 
 (deftest ordinary-arms-match-the-exact-binomial-sum
  (doseq [[a b c d] [[2 1 1 2] [3 7 5 2] [15 7 9 13] [40 60 50 50] [7 3 4 6]]]
    (is (close? (exact-greater a b c d)
                (beta/prob-greater (beta/prior a b) (beta/prior c d)) 1e-12)
        [a b c d])))
+
+(deftest the-cdf-resolves-deep-tails-relatively
+  ;; Beta(a, 1)'s cdf is x^a in closed form, so the cdf `prob-greater`
+  ;; evaluates for the other arm (`augur.special/beta-inc` at expit(w), at
+  ;; this arm's nodes) can be pinned point by point far into its lower
+  ;; tail, where the mass is 1e-20 to 1e-100 of the whole: an absolute
+  ;; floor on a panel's mass lets a single rule stand in for a tail and loses
+  ;; up to 1e-3 relative.
+  (doseq [a [2 5 10]
+          w (range -8.0 -32.0 -0.5)]
+    (let [x (m/expit w)
+          want (Math/pow x (double a))
+          got (sp/beta-inc (double a) 1.0 x)]
+      (is (and (pos? got) (Double/isFinite (double got))) [a w got "a deep-tail cdf exists"])
+      (is (rel-close? 1e-10 want got) [a w want got "relative to x^a"])))
+  ;; Two values verified independently: the regularized incomplete beta keeps
+  ;; ~1e-15 relative error where the mass is 1e-20 and 1e-35.
+  (is (rel-close? 1e-12 2.860752920016545E-20 (sp/beta-inc 5.0 1.0 (m/expit -9.0))))
+  (is (rel-close? 1e-12 1.7988079419861563E-35 (sp/beta-inc 10.0 1.0 (m/expit -8.0)))))
 
 (deftest comparisons-are-complementary-and-bounded
  (doseq [[a b c d] [[1e6 1 1 1e6] [1 1e6 5 1] [3 7 5 2] [0.5 0.5 2 5]

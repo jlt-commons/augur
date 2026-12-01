@@ -292,32 +292,57 @@
   "[lo mid hi left right depth] for each leaf of an adaptive bisection of
   [u, v] under g: a 10-point Gauss-Legendre rule on the whole span and on
   its two halves, a half kept once the two agree with the rule on the whole
-  span to within 1e-13 of the panel, or within `noise` of the integral over
-  [u, v] as a whole (`noise` is the integrand's own relative rounding, so a
-  panel is never cut further to resolve what is only rounding). A span is
-  also kept whole once it has been cut 50 times, when its mass is NaN or
-  below the smallest normal double (a panel whose mass has underflowed
-  cannot be measured and is negligible beside any panel that can), or when
-  the leaf budget of 20000 is spent, which bounds every shape; the budget
-  is never reached by a shape whose leaves are counted in the hundreds.
-  Smooth integrands converge in a handful of cuts per scale."
-  [g u v noise]
-  (let [top (rule-10-on g u v)
-        floor (if (and (= top top) (not (below-normal? top)) (pos? noise))
-                (* noise (Math/abs top))
-                1e-300)
-        sub (fn sub [lo hi w d budget]
-              (let [mid (* 0.5 (+ lo hi))
-                    left (rule-10-on g lo mid) right (rule-10-on g mid hi)
-                    leaf [lo mid hi left right d]]
-                (if (or (<= budget 0) (>= d 50) (not= w w) (below-normal? w)
-                        (<= (Math/abs w) floor)
-                        (<= (Math/abs (- (+ left right) w)) (max floor (* noise (Math/abs w)))))
-                  [leaf]
-                  (let [l (vec (sub lo mid left (inc d) (dec budget)))
-                        r (vec (sub mid hi right (inc d) (- budget (count l))))]
-                    (into l r)))))]
-    (if (= u v) [] (sub u v top 0 20000))))
+  span to within max(floor, `noise` of the panel), where `noise` is the
+  integrand's own relative rounding (a number, or a function of w when it
+  varies along the span, as a function of w) and the floor is
+  `noise` of the whole [u, v] or the `floor` given, the mass below which a
+  panel cannot move the whole. A panel is never kept merely for being
+  small: a rule's value on a steep panel underestimates its mass without
+  bound, so a panel the rule cannot resolve is cut, and a tail is resolved
+  relative to whatever floor it is given. A span is also kept whole once it
+  has been cut 50 times, when its mass is NaN or below the smallest normal
+  double (a panel whose mass has underflowed cannot be measured and is
+  negligible beside any panel that can), or when the leaf budget of 20000
+  is spent, which bounds every shape; the budget is never reached by a
+  shape whose leaves are counted in the hundreds. A panel is also kept
+  when it is rounding-limited: its halves disagree with it no less than
+  its parent's halves did with the parent, and by no more than 64 times
+  the rounding model, for cutting cannot resolve what is the samples'
+  rounding (measured: the density's own rounding sits at up to 36 times
+  its pointwise estimate, at a few points, Beta(5, 1) at w = -6.9 among
+  them), while a panel the rule cannot resolve improves by a large factor
+  with every cut and is never caught. Smooth integrands
+  converge in a handful of cuts per scale, tails included."
+  ([g u v noise] (adaptive-panels g u v noise nil))
+  ([g u v noise floor]
+   (let [nz (fn [^double w] (if (ifn? noise) (noise w) noise))
+         top (rule-10-on g u v)
+         floor (or floor (if (and (= top top) (not (below-normal? top)) (pos? (nz u)))
+                          (* (nz u) (Math/abs top))
+                          1e-300))
+         sub (fn sub [lo hi w d budget pd]
+               (let [mid (* 0.5 (+ lo hi))
+                     left (rule-10-on g lo mid) right (rule-10-on g mid hi)
+                     disc (Math/abs (- (+ left right) w))
+                     nz-mid (nz mid)
+                     ;; unresolved: kept for being below the floor, so its
+                     ;; value is only as good as the rule on a span that wide;
+                     ;; one kept as rounding-limited is as resolved as the
+                     ;; integrand's own rounding allows
+                     leaf [lo mid hi left right d (<= (Math/abs w) floor)]]
+                 (if (or (<= budget 0) (>= d 50) (not= w w) (below-normal? w)
+                         (= mid lo) (= mid hi)
+                         (<= disc (max floor (* nz-mid (Math/abs w))))
+                         ;; rounding-limited: no better than the parent, and
+                         ;; within 64 times the model, which a panel the rule
+                         ;; cannot resolve never is
+                         (and pd (>= disc (* 0.5 pd (Math/abs w)))
+                              (<= disc (* 64.0 nz-mid (Math/abs w)))))
+                   [leaf]
+                   (let [l (vec (sub lo mid left (inc d) (dec budget) (/ disc (Math/abs w))))
+                         r' (vec (sub mid hi right (inc d) (- budget (count l)) (/ disc (Math/abs w))))]
+                     (into l r')))))]
+     (if (= u v) [] (sub u v top 0 20000 nil)))))
 
 (defn adaptive-integral
   "The integral of g over [u, v] as the sum of `adaptive-panels`' leaves,
@@ -328,58 +353,10 @@
   concentrated integrand's peak at one end resolves far faster than one
   straddling it."
   (^double [g ^double u ^double v] (adaptive-integral g u v 1e-15))
-  (^double [g ^double u ^double v ^double noise] (adaptive-integral g u v noise u))
-  (^double [g ^double u ^double v ^double noise ^double split]
+  (^double [g ^double u ^double v noise] (adaptive-integral g u v noise u))
+  (^double [g ^double u ^double v noise ^double split]
    (letfn [(sum-leaves [^double lo ^double hi]
              (reduce (fn [^double s leaf] (+ s (leaf 3) (leaf 4))) 0.0 (adaptive-panels g lo hi noise)))]
      (if (< u split v)
        (+ (sum-leaves u split) (sum-leaves split v))
        (sum-leaves u v)))))
-
-(defn beta-logit-cdf-table
-  "Beta(a, b)'s cdf over logit space as a cumulative table: the adaptive
-  leaves of its stable logit-space density over `beta-logit-range`, the mass
-  below each of them, and the total. The lower tail is kept at its own scale
-  rather than rounded to 0, and the upper tail is the table's own mass
-  rather than 1 minus something, so a concentrated posterior's cdf loses no
-  digit anywhere; normalizing by the total is what makes the result exact
-  under a constant error in ln B."
-  [a b]
-  (let [g (fn [^double w] (Math/exp (beta-logit-log-density a b w)))
-        [lo hi] (beta-logit-range a b)
-        mode (beta-logit-mode a b)
-        noise (beta-logit-noise a b)
-        ;; the mode is an initial breakpoint: a panel straddling the peak of
-        ;; a concentrated density is resolved far more slowly than one with
-        ;; the peak at an end, and a symmetric one straddling its mode can
-        ;; spend its whole budget before either half is accepted
-        leaves (if (< lo mode hi)
-                 (into (vec (adaptive-panels g lo mode noise))
-                       (adaptive-panels g mode hi noise))
-                 (adaptive-panels g lo hi noise))
-        cum (vec (reductions + 0.0 (map (fn [leaf] (+ (leaf 3) (leaf 4))) leaves)))]
-    {:g g :leaves leaves :cum cum :lo lo :hi hi :total (peek cum)}))
-
-(defn beta-logit-cdf-at
-  "The table's cdf at w, in [0, 1]: 0 below its range, 1 above, else the
-  mass below w's leaf plus one 10-point rule from the nearest of that leaf's
-  lo, mid and hi, each a point the leaf's own masses were measured at, so
-  the cdf is continuous across leaves, all over the table's total."
-  ^double [table w]
-  (let [{:keys [g leaves cum lo hi total]} table]
-    (cond
-      (<= w lo) 0.0
-      (>= w hi) 1.0
-      (zero? total) 0.0
-      :else (let [n (count leaves)
-                  i (loop [l 0 h (dec n)]
-                      (if (= l h)
-                        l
-                        (let [mid (quot (+ l h) 2)]
-                          (if (< w ((leaves mid) 2)) (recur l mid) (recur (inc mid) h)))))
-                  [l m h left right] (leaves i)]
-              (/ (+ (cum i)
-                    (if (<= w m)
-                      (rule-10-on g l w)
-                      (+ left (rule-10-on g m w))))
-                 total)))))

@@ -98,10 +98,11 @@
 (defn prob-greater
   "P(p_A > p_B) for independent posteriors: the integral of A's density times
   B's cdf, in logit space, where the beta density is log-concave for every
-  shape and a concentrated one stays representable. B's cdf is a cumulative
-  table of adaptive panels of its stable log-space density
-  (`augur.special/beta-logit-cdf-table`), so no tail of it is rounded to 0 or
-  1; A's density is integrated against it by adaptive bisection over the
+  shape and a concentrated one stays representable. B's cdf is the regularized
+  incomplete beta itself, `augur.special/beta-inc` at expit(w), so no tail
+  of it is rounded to 0 or 1 and a deep-tail value keeps its relative
+  accuracy (a Beta(5, 1) cdf of 2.9e-20 agrees with x^5 to 1e-15); A's
+  density is integrated against it by adaptive bisection over the
   range holding all but e^-40 of A (`augur.special/adaptive-integral`: a
   10-point Gauss-Legendre rule, a panel accepted once its halves agree with
   it to 1e-13 relative or after 50 cuts), and the result is divided by A's
@@ -125,12 +126,11 @@
             mass-a (sp/adaptive-integral g-a lo hi noise mode)]
         (if (zero? mass-a)
           0.0
-          (let [cdf-b (sp/beta-logit-cdf-table ab bb)]
-            (m/clamp 0.0 1.0
-                     (/ (sp/adaptive-integral
-                        (fn [^double w] (* (g-a w) (sp/beta-logit-cdf-at cdf-b w)))
-                        lo hi noise mode)
-                        mass-a))))))))
+          (m/clamp 0.0 1.0
+                   (/ (sp/adaptive-integral
+                      (fn [^double w] (* (g-a w) (sp/beta-inc ab bb (m/expit w))))
+                      lo hi noise mode)
+                      mass-a)))))))
 
 (defn sample
   "[p rng']: a draw from the posterior, for Thompson sampling, from the
