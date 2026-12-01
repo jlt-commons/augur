@@ -140,6 +140,8 @@
   ^double [^double a ^double b ^double x]
   (Math/exp (- (+ (* (- a 1.0) (Math/log x)) (* (- b 1.0) (Math/log1p (- x)))) (m/log-beta a b))))
 
+;; --- stable integration on (0, 1) -----------------------------------------------------------------
+
 (defn gauss-legendre
   "[nodes weights] of the n-point Gauss-Legendre rule on [-1, 1]: each node
   a root of the Legendre polynomial P_n, found by Newton's method from
@@ -161,3 +163,223 @@
                       (let [[_ dp] (legendre x')] [x' (/ 2.0 (* (- 1.0 (* x' x')) dp dp))])
                       (recur x' (inc it))))))]
     [(mapv first roots) (mapv second roots)]))
+
+(defn- log-sigma
+  "ln σ(t) for σ the logistic function: min(t, 0) - log1p(e^-|t|), so the
+  argument of log1p never leaves [0, 1] and the value is right in both
+  tails, where it is -e^-t and t."
+  ^double [^double t]
+  (- (min t 0.0) (Math/log1p (Math/exp (- (Math/abs t))))))
+
+(defn- log-1+cosh
+  "ln(1 + cosh x) = ln 2 + 2 ln cosh(x/2): through log1p(2 sinh²(x/4)), exact
+  near 0, up to |x| 350, where sinh still fits; as |x| - ln 2 + 2 log1p(e^-|x|)
+  beyond, exact where cosh(x/2) is e^|x|/2 to rounding."
+  ^double [^double x]
+  (let [ax (Math/abs x)]
+    (if (< ax 350.0)
+      (let [s (Math/sinh (* 0.25 x))]
+        (+ 0.6931471805599453 (* 2.0 (Math/log1p (* 2.0 (* s s))))))
+      (- (+ ax (* 2.0 (Math/log1p (Math/exp (- ax))))) 0.6931471805599453))))
+
+(defn- log-sigma-diff
+  "D = ln σ(t) - ln σ(t*) = ln[σ(t) / σ(t*)]: as log1p of σ(-t) (e^(t - t*) - 1),
+  which keeps relative precision while that is small, wherever a density of
+  large parameters has mass; as ln of σ(t) + σ(-t) e^(t - t*), a sum of two
+  positives, once the first form's argument would approach -1; and from the
+  two log1p's past t - t* = 700, where expm1 overflows."
+  ^double [^double t ^double t*]
+  (let [d (- t t*)]
+    (if (> d 700.0)
+      (- (Math/log1p (Math/exp (- t*))) (Math/log1p (Math/exp (- t))))
+      (let [p (/ (Math/expm1 d) (+ 1.0 (Math/exp t)))]
+        (if (>= (+ 1.0 p) 1e-3)
+          (Math/log1p p)
+          (Math/log (+ (/ 1.0 (+ 1.0 (Math/exp (- t))))
+                       (/ (Math/exp d) (+ 1.0 (Math/exp t))))))))))
+
+(defn- log-sigma-diff-sum
+  "S = D(w, w*) + D(-w, -w*) = ln[(1 + cosh w*) / (1 + cosh w)]: near the
+  mode as log1p of the difference of the cosh's written as a product of
+  sinh's, so a small S keeps every digit; elsewhere as the difference of the
+  two ln(1 + cosh), where S is large enough for that to be enough."
+  ^double [^double w ^double w*]
+  (if (and (<= (Math/abs (- w w*)) 1.0) (<= (Math/abs w) 350.0) (<= (Math/abs w*) 350.0))
+    (Math/log1p (/ (* 2.0 (Math/sinh (* 0.5 (+ w w*))) (Math/sinh (* 0.5 (- w* w))))
+                  (+ 1.0 (Math/cosh w))))
+    (- (log-1+cosh w*) (log-1+cosh w))))
+
+(declare beta-logit-mode)
+
+(defn beta-logit-log-density
+  "ln of Beta(a, b)'s density in logit space: with p = σ(w) and the Jacobian
+  dp/dw = σ(w) σ(-w) folded in, a ln σ(w) + b ln σ(-w) - ln B(a, b), written
+  relative to its mode w* = ln(a/b) as
+
+    ln g(w*) + (a - b) D(w, w*) + b S(w, w*),
+
+  D = ln σ(w) - ln σ(w*) and S the same sum for -w (`log-sigma-diff`,
+  `log-sigma-diff-sum`), each evaluated so that its relative error is a few
+  1e-16. The error of ln g(w) is then 1e-16 of its drop below the mode, not
+  1e-16 of a + b: with a and b of 1e6 the direct form rounds the two O(1)
+  log-sigmas to 1e-16 and multiplies by 1e6, a 1e-10 noise in g that no
+  relative tolerance can resolve. The constant ln g(w*) carries whatever
+  error ln B(a, b) has (its three log-gammas cancel to 1e-9 at a = b = 1e6);
+  the integrators below divide by the mass they measure, which cancels it."
+  ^double [^double a ^double b ^double w]
+  (let [w* (beta-logit-mode a b)]
+    (+ (* (- a b) (log-sigma-diff w w*))
+       (* b (log-sigma-diff-sum w w*))
+       (* a (log-sigma w*))
+       (* b (log-sigma (- w*)))
+       (- (m/log-beta a b)))))
+
+(defn beta-logit-mode
+  "Where that density peaks, for every a, b > 0: ln(a / b), as the log of the
+  ratio while it is representable and as the difference of the logs beyond."
+  ^double [^double a ^double b]
+  (let [r (/ a b)]
+    (if (and (pos? r) (< r ##Inf))
+      (Math/log r)
+      (- (Math/log a) (Math/log b)))))
+
+(defn beta-logit-scale
+  "Its width near the mode: the curvature of the log density there, a b /
+  (a + b), inverted and rooted, sqrt(1/a + 1/b)."
+  ^double [^double a ^double b]
+  (Math/sqrt (+ (/ a) (/ b))))
+
+(defn beta-logit-range
+  "[lo hi] in logit space holding all but e^-40 of Beta(a, b): the mode and,
+  each way, 40 of the larger of the scale and the reciprocal of that tail's
+  decay rate, a toward -inf and b toward +inf, since the log density falls
+  off linearly at those rates far from the mode and quadratically near it."
+  [a b]
+  (let [mode (beta-logit-mode a b) s (beta-logit-scale a b)]
+    [(- mode (* 40.0 (max s (/ a)))) (+ mode (* 40.0 (max s (/ b))))]))
+
+;; --- adaptive Gauss-Legendre in one dimension -----------------------------------------------------------------
+
+(def ^:private rule-10
+  "[nodes weights] of the 10-point Gauss-Legendre rule, built once."
+  (delay (gauss-legendre 10)))
+
+(defn- rule-10-on
+  "The 10-point rule over [lo, hi]."
+  ^double [g ^double lo ^double hi]
+  (let [[xs ws] @rule-10
+        c (* 0.5 (+ lo hi)) h (* 0.5 (- hi lo))]
+    (* h (reduce + (map (fn [^double x ^double w] (* w (g (+ c (* h x))))) xs ws)))))
+
+(defn- below-normal?
+  "|x| under the smallest normal double, where rounding is no longer a fixed
+  relative share of the value and no relative tolerance can be met."
+  [^double x]
+  (< (Math/abs x) 2.2250738585072014E-308))
+
+(defn beta-logit-noise
+  "The relative rounding of Beta(a, b)'s logit-space density: its log is a
+  softplus scaled by a or b, so an absolute error of some 1e-16 in the
+  softplus leaves the density good to about 3e-19 (a + b) relative (3e-13
+  for a + b = 1e6, as measured), and never better than 1e-15. A panel
+  whose halves agree with it to within this share is resolved as far as
+  the integrand can be; past a + b = 3e9 that share exceeds 1e-12, and no
+  integration can return the probability to 1e-12."
+  ^double [^double a ^double b]
+  (max 1e-15 (* 3e-19 (+ a b))))
+
+(defn adaptive-panels
+  "[lo mid hi left right depth] for each leaf of an adaptive bisection of
+  [u, v] under g: a 10-point Gauss-Legendre rule on the whole span and on
+  its two halves, a half kept once the two agree with the rule on the whole
+  span to within 1e-13 of the panel, or within `noise` of the integral over
+  [u, v] as a whole (`noise` is the integrand's own relative rounding, so a
+  panel is never cut further to resolve what is only rounding). A span is
+  also kept whole once it has been cut 50 times, when its mass is NaN or
+  below the smallest normal double (a panel whose mass has underflowed
+  cannot be measured and is negligible beside any panel that can), or when
+  the leaf budget of 20000 is spent, which bounds every shape; the budget
+  is never reached by a shape whose leaves are counted in the hundreds.
+  Smooth integrands converge in a handful of cuts per scale."
+  [g u v noise]
+  (let [top (rule-10-on g u v)
+        floor (if (and (= top top) (not (below-normal? top)) (pos? noise))
+                (* noise (Math/abs top))
+                1e-300)
+        sub (fn sub [lo hi w d budget]
+              (let [mid (* 0.5 (+ lo hi))
+                    left (rule-10-on g lo mid) right (rule-10-on g mid hi)
+                    leaf [lo mid hi left right d]]
+                (if (or (<= budget 0) (>= d 50) (not= w w) (below-normal? w)
+                        (<= (Math/abs w) floor)
+                        (<= (Math/abs (- (+ left right) w)) (max floor (* noise (Math/abs w)))))
+                  [leaf]
+                  (let [l (vec (sub lo mid left (inc d) (dec budget)))
+                        r (vec (sub mid hi right (inc d) (- budget (count l))))]
+                    (into l r)))))]
+    (if (= u v) [] (sub u v top 0 20000))))
+
+(defn adaptive-integral
+  "The integral of g over [u, v] as the sum of `adaptive-panels`' leaves,
+  each its own two 10-point rules, so the value carries the halves' accuracy.
+  `noise` is the integrand's own relative rounding (see `adaptive-panels`);
+  a smooth integrand exact to the last digit takes the default 1e-15.
+  `split`, when within (u, v), is an initial breakpoint: a panel with a
+  concentrated integrand's peak at one end resolves far faster than one
+  straddling it."
+  (^double [g ^double u ^double v] (adaptive-integral g u v 1e-15))
+  (^double [g ^double u ^double v ^double noise] (adaptive-integral g u v noise u))
+  (^double [g ^double u ^double v ^double noise ^double split]
+   (letfn [(sum-leaves [^double lo ^double hi]
+             (reduce (fn [^double s leaf] (+ s (leaf 3) (leaf 4))) 0.0 (adaptive-panels g lo hi noise)))]
+     (if (< u split v)
+       (+ (sum-leaves u split) (sum-leaves split v))
+       (sum-leaves u v)))))
+
+(defn beta-logit-cdf-table
+  "Beta(a, b)'s cdf over logit space as a cumulative table: the adaptive
+  leaves of its stable logit-space density over `beta-logit-range`, the mass
+  below each of them, and the total. The lower tail is kept at its own scale
+  rather than rounded to 0, and the upper tail is the table's own mass
+  rather than 1 minus something, so a concentrated posterior's cdf loses no
+  digit anywhere; normalizing by the total is what makes the result exact
+  under a constant error in ln B."
+  [a b]
+  (let [g (fn [^double w] (Math/exp (beta-logit-log-density a b w)))
+        [lo hi] (beta-logit-range a b)
+        mode (beta-logit-mode a b)
+        noise (beta-logit-noise a b)
+        ;; the mode is an initial breakpoint: a panel straddling the peak of
+        ;; a concentrated density is resolved far more slowly than one with
+        ;; the peak at an end, and a symmetric one straddling its mode can
+        ;; spend its whole budget before either half is accepted
+        leaves (if (< lo mode hi)
+                 (into (vec (adaptive-panels g lo mode noise))
+                       (adaptive-panels g mode hi noise))
+                 (adaptive-panels g lo hi noise))
+        cum (vec (reductions + 0.0 (map (fn [leaf] (+ (leaf 3) (leaf 4))) leaves)))]
+    {:g g :leaves leaves :cum cum :lo lo :hi hi :total (peek cum)}))
+
+(defn beta-logit-cdf-at
+  "The table's cdf at w, in [0, 1]: 0 below its range, 1 above, else the
+  mass below w's leaf plus one 10-point rule from the nearest of that leaf's
+  lo, mid and hi, each a point the leaf's own masses were measured at, so
+  the cdf is continuous across leaves, all over the table's total."
+  ^double [table w]
+  (let [{:keys [g leaves cum lo hi total]} table]
+    (cond
+      (<= w lo) 0.0
+      (>= w hi) 1.0
+      (zero? total) 0.0
+      :else (let [n (count leaves)
+                  i (loop [l 0 h (dec n)]
+                      (if (= l h)
+                        l
+                        (let [mid (quot (+ l h) 2)]
+                          (if (< w ((leaves mid) 2)) (recur l mid) (recur (inc mid) h)))))
+                  [l m h left right] (leaves i)]
+              (/ (+ (cum i)
+                    (if (<= w m)
+                      (rule-10-on g l w)
+                      (+ left (rule-10-on g m w))))
+                 total)))))

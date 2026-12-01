@@ -95,20 +95,42 @@
   ^double [post lo hi]
   (- (cdf post hi) (cdf post lo)))
 
-(def ^:private rule (delay (sp/gauss-legendre 200)))
-
 (defn prob-greater
-  "P(p_A > p_B) for independent posteriors: the integral over [0 1] of A's
-  density times B's cdf, by 200-point Gauss-Legendre. The nodes stay off
-  the ends, where a posterior from Jeffreys' prior with k = 0 or k = n is
-  singular but integrable."
+  "P(p_A > p_B) for independent posteriors: the integral of A's density times
+  B's cdf, in logit space, where the beta density is log-concave for every
+  shape and a concentrated one stays representable. B's cdf is a cumulative
+  table of adaptive panels of its stable log-space density
+  (`augur.special/beta-logit-cdf-table`), so no tail of it is rounded to 0 or
+  1; A's density is integrated against it by adaptive bisection over the
+  range holding all but e^-40 of A (`augur.special/adaptive-integral`: a
+  10-point Gauss-Legendre rule, a panel accepted once its halves agree with
+  it to 1e-13 relative or after 50 cuts), and the result is divided by A's
+  mass over the same range, which cancels any error in ln B(a, b).
+
+  Returns a finite double in [0, 1]. Arms too far apart for their ranges to
+  touch give exactly 0 or 1; the same posterior against itself gives exactly
+  1/2 (the integral of g G is G^2 / 2). P(B > A) is `prob-greater` with the
+  arms swapped: it equals 1 - P(A > B) to the integrators' tolerance, not by
+  construction."
   ^double [post-a post-b]
-  (let [[xs ws] @rule
-        {aa :a ba :b} post-a {ab :a bb :b} post-b]
-    (reduce + 0.0 (map (fn [x w]
-                         (let [t (/ (+ x 1.0) 2.0)]
-                           (* (/ w 2.0) (sp/beta-pdf aa ba t) (sp/beta-inc ab bb t))))
-                       xs ws))))
+  (let [{aa :a ba :b} post-a {ab :a bb :b} post-b]
+    (if (and (= aa ab) (= ba bb))
+      ;; the integral of a density against its own cdf is exactly 1/2
+      ;; (d G^2 / 2), whatever the shape; quadrature would only round it
+      0.5
+      (let [g-a (fn [^double w] (Math/exp (sp/beta-logit-log-density aa ba w)))
+            [lo hi] (sp/beta-logit-range aa ba)
+            mode (sp/beta-logit-mode aa ba)
+            noise (sp/beta-logit-noise aa ba)
+            mass-a (sp/adaptive-integral g-a lo hi noise mode)]
+        (if (zero? mass-a)
+          0.0
+          (let [cdf-b (sp/beta-logit-cdf-table ab bb)]
+            (m/clamp 0.0 1.0
+                     (/ (sp/adaptive-integral
+                        (fn [^double w] (* (g-a w) (sp/beta-logit-cdf-at cdf-b w)))
+                        lo hi noise mode)
+                        mass-a))))))))
 
 (defn sample
   "[p rng']: a draw from the posterior, for Thompson sampling, from the

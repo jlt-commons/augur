@@ -2,6 +2,7 @@
   "Reference values are scipy's (betainc, betaincinv, 200-point
   Gauss-Legendre for P(A > B)), as samizdat's stats tests pin them."
   (:require [augur.beta :as beta]
+            [augur.math :as m]
             [clojure.edn]
             [clojure.test :refer [deftest is testing]]))
 
@@ -41,6 +42,67 @@
   (is (close? 0.9724 (beta/prob-greater (post 14 20) (post 8 20)) 2e-3))
   (is (close? 0.5 (beta/prob-greater (post 10 20) (post 10 20)) 1e-6) "the same record is a coin flip")
   (is (< (beta/prob-greater (post 8 20) (post 14 20)) 0.03)))
+
+;; The comparisons below pin what the fixed 200-point rule could not: a density
+;; concentrated within 1e-6 of an end, two such densities, and a singular one.
+;; Every expected value is derived here, not sampled from the implementation.
+
+(defn- factorial [n] (reduce *' 1N (range 1 (inc n))))
+
+(defn- exact-greater
+ "P(A > B) in exact rationals for integer Beta(a, b) against integer
+ Beta(c, d): B's cdf is the binomial sum Σ_{j=c}^{c+d-1} C(c+d-1, j) x^j
+ (1-x)^(c+d-1-j), and each of its terms integrates against A's density to
+ B(a+j, b+c+d-1-j) / B(a, b)."
+ [a b c d]
+ (let [n (dec (+ c d))
+       choose (fn [j] (/ (factorial n) (*' (factorial j) (factorial (- n j)))))
+       B (fn [p q] (/ (*' (factorial (dec p)) (factorial (dec q))) (factorial (dec (+ p q)))))]
+   (double (reduce + (for [j (range c (inc n))]
+                       (*' (choose j) (/ (B (+ a j) (+ b (- n j))) (B a b))))))))
+
+(deftest concentrated-arms-compare-accurately
+ (let [a (beta/prior 1e6 1) b (beta/prior 1 1e6)]
+   (is (close? 1.0 (beta/prob-greater a b) 1e-12) "P(A > B) is one to 1e-12")
+   (is (close? 0.0 (beta/prob-greater b a) 1e-12) "P(B > A) is zero to 1e-12"))
+ ;; Beta(n, 1) against Beta(1, n): P(B > A) is the integral of n (1-x)^(n-1)
+ ;; against A's cdf x^n, which is n B(n+1, n) = n n! (n-1)! / (2n)!.
+ (doseq [n [2 3 5 10 100]]
+   (let [a (beta/prior n 1) b (beta/prior 1 n)
+         p (Math/exp (+ (Math/log n) (m/log-gamma (inc n)) (m/log-gamma n)
+                        (- (m/log-gamma (inc (* 2 n))))))]
+     (is (close? (- 1.0 p) (beta/prob-greater a b) 1e-12) [n :a-over-b])
+     (is (close? p (beta/prob-greater b a) 1e-12) [n :b-over-a]))))
+
+(deftest the-same-arm-is-a-coin-flip-whatever-its-shape
+ (doseq [[a b] [[2 5] [1 1] [0.5 0.5] [1 1e6] [0.5 1e6] [1e6 1e6] [1e6 1]]]
+   (is (close? 0.5 (beta/prob-greater (beta/prior a b) (beta/prior a b)) 1e-12) [a b])))
+
+(deftest a-sharp-lower-tail-against-a-flat-arm
+ ;; Beta(1, 1e6) against Beta(5, 1): P(A > B) integrates A's density
+ ;; 1e6 (1-x)^(1e6-1) against B's cdf x^5: P(A > B) = 5 B(5, 1e6+1) = 5 . 4! / ((1e6+1)...(1e6+5)) = 1.2e-28,
+ ;; and P(B > A) is its complement, which rounds to exactly 1.
+ (let [a (beta/prior 1 1e6) b (beta/prior 5 1)
+       p (* 5 (/ 24.0 (reduce * 1.0 (map (fn [k] (+ 1e6 k)) (range 1 6)))))]
+   (is (close? p (beta/prob-greater a b) 1e-12))
+   (is (close? (- 1.0 p) (beta/prob-greater b a) 1e-12))))
+
+(deftest ordinary-arms-match-the-exact-binomial-sum
+ (doseq [[a b c d] [[2 1 1 2] [3 7 5 2] [15 7 9 13] [40 60 50 50] [7 3 4 6]]]
+   (is (close? (exact-greater a b c d)
+               (beta/prob-greater (beta/prior a b) (beta/prior c d)) 1e-12)
+       [a b c d])))
+
+(deftest comparisons-are-complementary-and-bounded
+ (doseq [[a b c d] [[1e6 1 1 1e6] [1 1e6 5 1] [3 7 5 2] [0.5 0.5 2 5]
+                    [1e6 1e6 1000001 1e6] [1e6 1e6 1e6 1000001]
+                    [1e6 1e6 1e5 2e6] [0.1 0.1 0.1 0.1] [2 3 1e6 1]
+                    [0.5 0.5 0.5 1e6]]]
+   (let [p (beta/prob-greater (beta/prior a b) (beta/prior c d))
+         q (beta/prob-greater (beta/prior c d) (beta/prior a b))]
+     (is (<= 0.0 p 1.0) [a b c d :p p])
+     (is (<= 0.0 q 1.0) [a b c d :q q])
+     (is (< (Math/abs (- 1.0 (+ p q))) 1e-10) [a b c d p q]))))
 
 (deftest evidence-fades-to-the-prior
   (let [p (beta/prior 2.0 3.0)
