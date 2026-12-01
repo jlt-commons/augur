@@ -95,14 +95,32 @@
   ^double [post lo hi]
   (- (cdf post hi) (cdf post lo)))
 
+(def ^:private central-drop
+  "How far below its peak Beta(a, b)'s logit-space density may have fallen
+  for its cdf still to be read from `augur.special/beta-logit-cdf`: the
+  table's relative error is a few 1e-14 up to a fall of 10 and 2e-11 at 15
+  (measured against closed forms over seven shapes), while `beta-inc`'s is
+  (a + b) . 3e-15 through the body, 1.6e-9 at a + b = 1e6, and about 1e-14
+  in a deep tail. Beyond it the table's error grows like e^drop, so there
+  `beta-inc` is the better of the two, and the switch costs no more than
+  the table's floor: the two agree at the edge to within `beta-logit-noise`
+  of B, absolute, where G_B is already small."
+  15.0)
+
 (defn prob-greater
   "P(p_A > p_B) for independent posteriors: the integral of A's density times
   B's cdf, in logit space, where the beta density is log-concave for every
-  shape and a concentrated one stays representable. B's cdf is the regularized
-  incomplete beta itself, `augur.special/beta-inc` at expit(w), so no tail
-  of it is rounded to 0 or 1 and a deep-tail value keeps its relative
-  accuracy (a Beta(5, 1) cdf of 2.9e-20 agrees with x^5 to 1e-15); A's
-  density is integrated against it by adaptive bisection over the
+  shape and a concentrated one stays representable. B's cdf is read two
+  ways: over B's central range (`augur.special/beta-logit-central-range`,
+  where its density is within `central-drop` of its peak) from the
+  normalized cumulative table `augur.special/beta-logit-cdf`, built on
+  first use and exact to a few 1e-14 relative there, which a near-balanced
+  pair needs (Beta(1e6, 1) against Beta(999999, 1) is a / (a + c) exactly,
+  and `beta-inc` at c = 1e6 moves it by 6e-10); beyond that range from the
+  regularized incomplete beta itself, `augur.special/beta-inc` at expit(w),
+  which keeps a deep tail's relative accuracy (a Beta(5, 1) cdf of 2.9e-20
+  agrees with x^5 to 1e-15) where the table's leaves are under its floor.
+  A's density is integrated against it by adaptive bisection over the
   range holding all but e^-40 of A (`augur.special/adaptive-integral`: a
   10-point Gauss-Legendre rule, a panel accepted once its halves agree with
   it to 1e-13 relative or after 50 cuts), and the result is divided by A's
@@ -126,11 +144,17 @@
             mass-a (sp/adaptive-integral g-a lo hi noise mode)]
         (if (zero? mass-a)
           0.0
-          (m/clamp 0.0 1.0
-                   (/ (sp/adaptive-integral
-                      (fn [^double w] (* (g-a w) (sp/beta-inc ab bb (m/expit w))))
-                      lo hi noise mode)
-                      mass-a)))))))
+          (let [table-b (sp/beta-logit-cdf ab bb)
+                [clo chi] (sp/beta-logit-central-range ab bb central-drop)
+                cdf-b (fn [^double w]
+                        (if (<= clo w chi)
+                          (sp/beta-logit-cdf-at @table-b w)
+                          (sp/beta-inc ab bb (m/expit w))))]
+            (m/clamp 0.0 1.0
+                     (/ (sp/adaptive-integral
+                        (fn [^double w] (* (g-a w) (cdf-b w)))
+                        lo hi noise mode)
+                        mass-a))))))))
 
 (defn sample
   "[p rng']: a draw from the posterior, for Thompson sampling, from the

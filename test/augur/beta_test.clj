@@ -69,6 +69,21 @@
    (double (reduce + (for [j (range c (inc n))]
                        (*' (choose j) (/ (B (+ a j) (+ b (- n j))) (B a b))))))))
 
+(defn- beta-c1-cdf
+ "Beta(c, 1)'s cdf at logit w, exp(c ln sigma(w)), with ln sigma from the
+ softplus so its error is a few 1e-16 relative at any c (x^c through
+ Math/pow and expit loses c . 1e-16, 2e-10 at c = 1e6)."
+ [c w]
+ (Math/exp (* c (if (pos? w) (- (Math/log1p (Math/exp (- w))))
+                  (- w (Math/log1p (Math/exp w)))))))
+
+(defn- central-edge
+  "The lower edge of the cdf table's central range for Beta(c, 1): the logit
+  at which its density has fallen by 15 from its peak, where `prob-greater`
+  switches from the table to `beta-inc`."
+  [c]
+  (first (sp/beta-logit-central-range c 1.0 15.0)))
+
 (deftest concentrated-arms-compare-accurately
  (let [a (beta/prior 1e6 1) b (beta/prior 1 1e6)]
    (is (close? 1.0 (beta/prob-greater a b) 1e-12) "P(A > B) is one to 1e-12")
@@ -81,6 +96,58 @@
                         (- (m/log-gamma (inc (* 2 n))))))]
      (is (close? (- 1.0 p) (beta/prob-greater a b) 1e-12) [n :a-over-b])
      (is (close? p (beta/prob-greater b a) 1e-12) [n :b-over-a]))))
+
+(deftest near-balanced-arms-are-exact-to-the-last-digit
+  ;; Beta(a, 1) against Beta(c, 1): P(A > B) = E[B^a] = ∫ a x^(a-1) x^c dx = a / (a + c),
+  ;; exactly, so a near-balanced concentrated pair has its answer to a double's
+  ;; rounding: a = 1e6 against c = 999999 is 0.500000250000125. Each direction is
+  ;; pinned by the closed form rather than by 1 - p, so neither can borrow the
+  ;; other's error; an evaluation of B's cdf good to c . 1e-15 relative, which is
+  ;; 1.6e-9 at c = 1e6, moves this by 5e-10.
+  (doseq [[a c] [[1e6 999999] [1e6 1000001] [999999 1e6] [1e6 990000] [1e5 99999]
+                 [1000 999] [10 9] [5 1] [2 1] [1 3] [0.5 0.25]]]
+    (let [A (beta/prior a 1) B (beta/prior c 1)]
+      (is (close? (/ a (+ a c)) (beta/prob-greater A B) 1e-12) [a c :a-over-b])
+      (is (close? (/ c (+ a c)) (beta/prob-greater B A) 1e-12) [a c :b-over-a]))))
+
+(deftest b-s-cdf-switches-where-the-table-loses-digits
+  ;; `prob-greater` reads B's cdf from the cumulative table over the central
+  ;; range of B and from `beta-inc` beyond it (`augur.special/beta-logit-cdf`,
+  ;; `beta-logit-central-range`). Each is pinned against the closed form on
+  ;; both sides of the edge, so the switch is justified rather than moved:
+  ;; over the body the table keeps 1e-12 relative where beta-inc, good to
+  ;; (a + b) . 2e-15 relative, does not at c = 1e6; beyond the edge beta-inc
+  ;; keeps 1e-12 relative in a deep tail where the table's leaves are under
+  ;; its floor and it does not; and the two agree at the edge to within the
+  ;; table's floor, so the switch is no jump.
+  (doseq [c [5.0 999999.0]
+          :let [w-s (central-edge c)
+                tbl @(sp/beta-logit-cdf c 1.0)
+                noise (sp/beta-logit-noise c 1.0)
+                mode (sp/beta-logit-mode c 1.0)
+                table (fn [w] (sp/beta-logit-cdf-at tbl w))
+                inc-cdf (fn [w] (sp/beta-inc c 1.0 (m/expit w)))
+                truth (fn [w] (beta-c1-cdf c w))]]
+    (doseq [w [(- mode 1.0) mode w-s]]
+      (is (rel-close? 1e-12 (truth w) (table w)) [c w "the table over the body, to its edge"]))
+    ;; the re-review's regression, at the cdf: beta-inc's relative error is
+    ;; c . 2e-15 through the body, 2e-9 at c = 1e6, and the integral of it
+    ;; moves Beta(1e6, 1) against Beta(999999, 1) by 6e-10
+    (if (< c 1e5)
+      (is (rel-close? 1e-12 (truth mode) (inc-cdf mode)) [c mode "beta-inc over the body, small c"])
+      (is (not (rel-close? 1e-12 (truth mode) (inc-cdf mode))) [c mode "beta-inc over the body, concentrated"]))
+    (is (<= (Math/abs (- (table w-s) (inc-cdf w-s))) noise) [c w-s "the methods agree at the edge to the table's floor"])
+    ;; beyond the edge: a deep tail keeps its relative accuracy through
+    ;; beta-inc, where the table does not; a concentrated B has G under
+    ;; e^-15 there, so beta-inc's c . 2e-15 relative is under 1e-15 absolute,
+    ;; which no 1e-12 probability can see
+    (doseq [w [(- w-s 1.0) (- w-s 4.0)]]
+      (if (< c 1e5)
+        (is (rel-close? 1e-12 (truth w) (inc-cdf w)) [c w "beta-inc beyond the edge, deep tail: relative"])
+        (is (<= (Math/abs (- (inc-cdf w) (truth w))) 1e-15) [c w "beta-inc beyond the edge, concentrated: absolute"])))
+    (when (< c 1e5)
+      (is (not (rel-close? 1e-12 (truth (- w-s 4.0)) (table (- w-s 4.0))))
+          [c (- w-s 4.0) "the table beyond the edge, deep tail: it loses the digits beta-inc keeps"]))))
 
 (deftest the-same-arm-is-a-coin-flip-whatever-its-shape
  (doseq [[a b] [[2 5] [1 1] [0.5 0.5] [1 1e6] [0.5 1e6] [1e6 1e6] [1e6 1]]]

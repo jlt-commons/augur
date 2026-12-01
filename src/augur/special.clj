@@ -360,3 +360,97 @@
      (if (< u split v)
        (+ (sum-leaves u split) (sum-leaves split v))
        (sum-leaves u v)))))
+
+;; --- the beta cdf in logit space -------------------------------------------------------------------
+
+(defn- bisect-fall
+  "The logit in [outer, inner] where the monotone `fall` crosses `drop`:
+  `outer` is a point whose fall exceeds it and `inner` the mode, whose fall
+  is 0; 60 halvings, or `outer` itself when its fall is already within it."
+  [fall drop outer inner]
+  (if (<= (fall outer) drop)
+    outer
+    (loop [o outer in inner k 0]
+      (if (>= k 60)
+        in
+        (let [mid (* 0.5 (+ o in))]
+          (if (> (fall mid) drop)
+            (recur mid in (inc k))
+            (recur o mid (inc k))))))))
+
+(defn beta-logit-central-range
+  "[lo hi] in logit space where Beta(a, b)'s density is within `drop` of its
+  peak: the mode and, each way, the logit at which ln g has fallen by
+  `drop`, by bisection on the concave log density between the mode and the
+  end of `beta-logit-range`, whose fall is 40 or more. The cdf table below
+  is exact to a few 1e-14 relative here and loses digits beyond it, as its
+  leaves are then kept only for being under its floor."
+  [a b drop]
+  (let [mode (beta-logit-mode a b)
+        peak (beta-logit-log-density a b mode)
+        fall (fn [^double w] (- peak (beta-logit-log-density a b w)))
+        [lo hi] (beta-logit-range a b)]
+    [(bisect-fall fall drop lo mode) (bisect-fall fall drop hi mode)]))
+
+(defn beta-logit-cdf
+  "Beta(a, b)'s cdf over logit space as a cumulative table, built on first
+  use: the adaptive leaves of its stable logit-space density over
+  `beta-logit-range`, split at the mode, with the mass below each of them,
+  and the total. The lower tail is kept at its own scale rather than
+  rounded to 0, and the upper tail is the table's own mass rather than 1
+  minus something, so a concentrated posterior's cdf loses no digit
+  anywhere; normalizing by the total is what makes the result exact under a
+  constant error in ln B.
+
+  Stopping rule: `adaptive-panels`' over the density with `beta-logit-noise`
+  as its relative tolerance, a panel kept once its halves agree with it to
+  within max(floor, that noise of the panel) or when rounding-limited,
+  after 50 cuts, on a sub-normal whole, or at 20000 leaves. Measured
+  against closed forms, the table's relative error is a few 1e-14 over
+  `beta-logit-central-range` and grows like e^drop beyond it (2e-11 at a
+  drop of 15, 8e-5 at 30), since a leaf under the floor is one rule on a
+  span up to 40 wide: a consumer takes `beta-inc` beyond that range, and
+  `augur.beta/prob-greater` does. Unrepresentable limiting case: past
+  a + b of about 3e9 the density's own relative rounding exceeds 1e-12, so
+  no integration can return the probability to 1e-12."
+  [a b]
+  (delay
+   (let [g (fn [^double w] (Math/exp (beta-logit-log-density a b w)))
+         [lo hi] (beta-logit-range a b)
+         mode (beta-logit-mode a b)
+         noise (beta-logit-noise a b)
+         ;; the mode is an initial breakpoint: a panel straddling the peak of
+         ;; a concentrated density is resolved far more slowly than one with
+         ;; the peak at an end, and a symmetric one straddling its mode can
+         ;; spend its whole budget before either half is accepted
+         leaves (if (< lo mode hi)
+                  (into (vec (adaptive-panels g lo mode noise))
+                        (adaptive-panels g mode hi noise))
+                  (adaptive-panels g lo hi noise))
+         cum (vec (reductions + 0.0 (map (fn [leaf] (+ (leaf 3) (leaf 4))) leaves)))]
+     {:g g :leaves leaves :cum cum :lo lo :hi hi :total (peek cum)})))
+
+(defn beta-logit-cdf-at
+  "The realized table's cdf at w, in [0, 1]: 0 below its range, 1 above,
+  else the mass below w's leaf plus one 10-point rule from the nearest of
+  that leaf's lo, mid and hi, each a point the leaf's own masses were
+  measured at, so the cdf is continuous across leaves, all over the
+  table's total."
+  ^double [table w]
+  (let [{:keys [g leaves cum lo hi total]} table]
+    (cond
+      (<= w lo) 0.0
+      (>= w hi) 1.0
+      (zero? total) 0.0
+      :else (let [n (count leaves)
+                  i (loop [l 0 h (dec n)]
+                      (if (= l h)
+                        l
+                        (let [mid (quot (+ l h) 2)]
+                          (if (< w ((leaves mid) 2)) (recur l mid) (recur (inc mid) h)))))
+                  [l m h left right] (leaves i)]
+              (/ (+ (cum i)
+                    (if (<= w m)
+                      (rule-10-on g l w)
+                      (+ left (rule-10-on g m w))))
+                 total)))))
