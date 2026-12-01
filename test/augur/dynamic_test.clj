@@ -1165,3 +1165,32 @@
       (is (< (Math/abs (- (* 3.0 -1.5281633245672)
                           (d/log-score avg [{:x [1.0] :y 0 :w 3.0}])))
              1e-12)))))
+
+(deftest a-pooled-poisson-average-scores-the-mixture-under-every-rule
+  ;; whatever the weighting rule, the models scored are the members with
+  ;; their weights, so P(0) is the same (e^-1 + e^-e) / 2 as under the
+  ;; posterior rule. :synth pools the linear predictors for the forecast,
+  ;; but scoring one Poisson at that pooled mean gave -0.5304248854512155:
+  ;; a single predictive far too confident for members that disagree.
+  (let [models {:a (d/poisson {:mean [0.0] :var [0.0] :discount 1.0})
+                :b (d/poisson {:mean [1.0] :var [0.0] :discount 1.0})}]
+    (doseq [[rule weighting] [[:posterior nil]
+                              [:temper {:rule :temper :power 1.0}]
+                              [:stack {:rule :stack :rate 0.5 :floor 0.0}]
+                              [:synth {:rule :synth :discount 1.0 :var 1.0}]]
+            :let [avg (d/averaged models (cond-> {:forget 1.0} weighting (assoc :weighting weighting)))]]
+      (testing (name rule)
+        (is (= -1.528163324567199 (d/log-score avg [{:x [1.0] :y 0}])))))
+    (testing ":evidence, which starts all on its base"
+      ;; the members have no coefficient uncertainty, so a period leaves
+      ;; their rates 1 and e; its row y = 3 gives b a gain of (ll_b - ll_a) / n
+      ;; = (4 - e) / 1 over a, so the weights are 1 / (5 - e) and (4 - e) / (5 - e)
+      ;; and P(0) is their weighted mixture, not a Poisson at the pooled mean
+      ;; (which scored -0.5617337791877024).
+      (let [avg (-> (d/averaged models {:forget 1.0 :weighting {:rule :evidence :base :a :scale 1.0}})
+                    (d/step [{:x [1.0] :y 3}]))
+            wa (/ 1.0 (- 5.0 (Math/E)))
+            wb (/ (- 4.0 (Math/E)) (- 5.0 (Math/E)))
+            expected (Math/log (+ (* wa (Math/exp -1.0)) (* wb (Math/exp (- (Math/E))))))]
+        (is (= {:a wa :b wb} (:w avg)))
+        (is (< (Math/abs (- expected (d/log-score avg [{:x [1.0] :y 0}]))) 1e-12))))))

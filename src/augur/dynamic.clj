@@ -318,9 +318,10 @@
   uncertainty integrated over; the rows scored independently against that
   state. (An average weighs its linear models on their sequential
   evidence, each row given the ones before it.) An average of linear or
-  Poisson models is scored as the mixture it forecasts, the weighted
-  log-sum-exp of the members' predictive probabilities; a pooled average
-  (:evidence or :synth), which forecasts one predictive, as that one."
+  Poisson models is scored as the mixture of its members, the weighted
+  log-sum-exp of the members' predictive probabilities, whatever the
+  weighting rule: a pooled average (:evidence or :synth) forecasts one
+  predictive, but is still scored as its members with their weights."
   [state rows]
   (if (and (not= :averaged (:type state)) (some :shared rows))
     (shared-score (:type state) rows
@@ -336,12 +337,11 @@
                   :logistic (let [p (predict state x o)]
                               (* w (Math/log (Math/max 1e-300 (if (event? y) p (- 1.0 p))))))
                   ;; the mixture of the members' predictive probabilities, each
-                  ;; member's uncertainty included; a pooled average is one
-                  ;; predictive, scored as that
-                  :poisson (if (pooled? state)
-                             (let [{:keys [f q]} (pooled-moments state x o)]
-                               (* w (poisson-log-predictive (double f) (double q) (double y))))
-                             (* w (mixture-log-score state x y o))))
+                  ;; member's uncertainty included, whatever the weighting rule:
+                  ;; a pooled average (:evidence or :synth) pools the members'
+                  ;; linear predictors for its forecast, but is still scored as
+                  ;; the members with their weights
+                  :poisson (* w (mixture-log-score state x y o)))
                 (case (:type state)
                   :logistic (let [p (predict state x o)]
                               (* w (Math/log (Math/max 1e-300 (if (event? y) p (- 1.0 p))))))
