@@ -20,6 +20,17 @@
                 (ledger/resolve [:f i] y {:at (inc i)})))
           L (map-indexed vector pairs)))
 
+(defn- run-with
+  "A ledger after forecasts [p outcome bench] under key k, each registered
+  with its benchmarks (nil for none) then resolved."
+  [L triples]
+  (reduce (fn [L [i [p y bench]]]
+            (-> L
+                (ledger/register (cond-> {:id [:f i] :key k :p p :at i}
+                                  bench (assoc :bench bench)))
+                (ledger/resolve [:f i] y {:at (inc i)})))
+          L (map-indexed vector triples)))
+
 (deftest forecasts-are-scored-against-their-benchmarks
   (let [L (run (ledger/empty opts) [[0.9 true] [0.8 true] [0.2 false] [0.3 true]])
         r (ledger/record L k)]
@@ -30,6 +41,89 @@
     (is (= 0 (:open r)))
     (is (= 4 (count (ledger/rows L k))))
     (is (= [:f 0] (:id (first (ledger/rows L k)))))))
+
+(deftest skill-is-paired-with-its-benchmark
+  (testing "a benchmark is scored only on the rows it forecast"
+    (let [L (run-with (ledger/empty opts) [[0.9 true {:prior 0.5}] [0.9 false nil]])
+          r (ledger/record L k)
+          e (get-in L [:by-key k :bench :prior])]
+      (is (= 2.0 (:n r)) "the key keeps both rows")
+      (is (close? 1.0 (:n e) 1e-12) "the benchmark keeps one")
+      (is (close? 0.25 (:brier e) 1e-12))
+      (is (close? 0.01 (:model-brier e) 1e-12) "the model's sum covers that same row")
+      (is (close? 0.96 (get-in r [:skill :prior]) 1e-12) "1 - 0.01/0.25 over the paired row")
+      (is (not (close? -2.28 (get-in r [:skill :prior]) 1e-9)) "not the key's 0.82 over both rows")))
+  (testing "a benchmark introduced once the key has rows pairs from its first row"
+    (let [L (run-with (ledger/empty opts) [[0.9 true nil] [0.3 true {:late 0.6}]])
+          r (ledger/record L k)
+          e (get-in L [:by-key k :bench :late])]
+      (is (= 2.0 (:n r)))
+      (is (close? 1.0 (:n e) 1e-12))
+      (is (close? 0.49 (:model-brier e) 1e-12))
+      (is (close? 0.16 (:brier e) 1e-12))
+      (is (close? -2.0625 (get-in r [:skill :late]) 1e-12) "1 - 0.49/0.16")
+      (is (= #{:late} (set (keys (:skill r))))))))
+
+(deftest skill-decays-on-the-benchmarks-own-clock
+  (let [L (run-with (ledger/empty (assoc opts :forget 0.5))
+                    [[0.8 true {:b 0.6}] [0.9 false nil] [0.7 true {:b 0.4}]])
+        r (ledger/record L k)
+        e (get-in L [:by-key k :bench :b])]
+    (is (close? 1.75 (:n r) 1e-12) "the key decays at each of its three resolutions")
+    (is (close? 1.5 (:n e) 1e-12) "the benchmark only at its two")
+    (is (close? 0.44 (:brier e) 1e-12) "0.5*0.16 + 0.36")
+    (is (close? 0.11 (:model-brier e) 1e-12) "0.5*0.04 + 0.09 on the same clock")
+    (is (close? 0.75 (get-in r [:skill :b]) 1e-12) "1 - 0.11/0.44")
+    (is (not (close? -0.14772727272727293 (get-in r [:skill :b]) 1e-9)) "not the key's 0.505 over all three")))
+
+(deftest skill-needs-a-paired-model-sum
+  (testing "a benchmark sum kept before :model-brier yields no skill"
+    (let [L (-> (run-with (ledger/empty opts) [[0.9 true {:prior 0.5}]])
+                (update-in [:by-key k :bench :prior] dissoc :model-brier))
+          r (ledger/record L k)]
+      (is (= {} (:skill r)) "no fallback to the key's sums")
+      (is (close? 0.01 (:brier r) 1e-12) "the key's own score is untouched")))
+  (testing "nor do later rows, which cannot pair with the old sum"
+    (let [L (-> (run-with (ledger/empty opts) [[0.9 true {:prior 0.5}]])
+                (update-in [:by-key k :bench :prior] dissoc :model-brier)
+                (run-with [[0.3 true {:prior 0.5}]]))
+          r (ledger/record L k)
+          e (get-in L [:by-key k :bench :prior])]
+      (is (= {} (:skill r)))
+      (is (close? 2.0 (:n e) 1e-12) "the benchmark's own sum still grows")
+      (is (close? 0.5 (:brier e) 1e-12))
+      (is (not (contains? e :model-brier)) "no model sum over just the new row"))))
+
+(deftest folded-keys-keep-their-benchmark-pairs
+  (let [fold (fn [L [i key p bench]]
+               (-> L
+                   (ledger/register (cond-> {:id [:f i] :key key :p p :at i}
+                                      bench (assoc :bench bench)))
+                   (ledger/resolve [:f i] true {:at (inc i)})))
+        one-key (assoc opts :max-keys 1)
+        other-b (fn [L] (get-in L [:by-key ::ledger/other :bench :b]))]
+    (testing "both sides paired: the sums add"
+      (let [L (reduce fold (ledger/empty one-key) [[0 :a 0.9 {:b 0.5}] [1 :b 0.3 {:b 0.5}] [2 :c 0.5 nil]])
+            r (ledger/record L ::ledger/other)
+            e (other-b L)]
+        (is (= 2 (:dropped-keys (ledger/stats L))))
+        (is (close? 2.0 (:n r) 1e-12))
+        (is (close? 2.0 (:n e) 1e-12))
+        (is (close? 0.5 (:brier e) 1e-12))
+        (is (close? 0.5 (:model-brier e) 1e-12))
+        (is (close? 0.0 (get-in r [:skill :b]) 1e-12) "1 - 0.5/0.5")))
+    (testing "one side unpaired (a sum kept before :model-brier): no skill, no half pair"
+      (let [L (-> (ledger/empty one-key)
+                  (fold [0 :a 0.9 {:b 0.5}])
+                  (update-in [:by-key :a :bench :b] dissoc :model-brier)
+                  (fold [1 :b 0.3 {:b 0.5}])
+                  (fold [2 :c 0.5 nil]))
+            r (ledger/record L ::ledger/other)
+            e (other-b L)]
+        (is (close? 2.0 (:n e) 1e-12))
+        (is (close? 0.5 (:brier e) 1e-12))
+        (is (not (contains? e :model-brier)) "not just the new key's 0.49 over two rows")
+        (is (= {} (:skill r)))))))
 
 (deftest recalibration-learns-the-keys-record
   (let [L (run (ledger/empty opts) (for [i (range 200)] [0.9 (even? i)]))]
