@@ -1,6 +1,7 @@
 (ns augur.dynamic-test
   (:require [augur.dynamic :as d]
             [augur.math :as m]
+            [clojure.edn :as edn]
             [clojure.test :refer [deftest is testing]]))
 
 (defn- rows
@@ -218,7 +219,7 @@
         sv (/ (+ (* n0 s0) (reduce + (map #(* % %) ys)) (/ (* m0 m0) c0) (- (* b b p))) (+ n0 (count xs)))]
     (is (close? (d/means st) [b] 1e-12))
     (is (< (Math/abs (- (:s st) sv)) 1e-12))
-    (is (< (Math/abs (- (aget ^doubles (:c st) 0) (/ sv p))) 1e-12))
+    (is (< (Math/abs (- ((:c st) 0) (/ sv p))) 1e-12))
     (is (= (+ n0 4.0) (:n st)))))
 
 (deftest a-weight-is-the-row-repeated
@@ -247,7 +248,7 @@
   (testing "a period without rows: only the discount"
     (let [st (d/step (d/linear {:mean [1.0] :var [1.0] :discount 0.5 :s0 0.3 :n0 4.0}) [])]
       (is (= [1.0] (d/means st))) (is (= 0.3 (:s st))) (is (= 4.0 (:n st)))
-      (is (= 2.0 (aget ^doubles (:c st) 0)))))
+      (is (= 2.0 ((:c st) 0)))))
   (testing "the averaged predictive carries the noise"
     (let [avg (d/averaged {:a (d/linear {:mean [0.0] :var [1.0] :discount 1.0 :s0 0.2})
                            :b (d/linear {:mean [0.0] :var [1.0] :discount 1.0 :s0 0.4})} {:forget 1.0})]
@@ -344,11 +345,11 @@
     (let [st (d/step (d/logistic {:mean [0 0] :var [4 1] :discount 0.5 :inputs [0 1]
                                   :by {:index 2 :groups 2 :slopes [1] :tau 0.1}})
                      [])
-          ^doubles c (:c st)
+          c (:c st)
           k (:k st)]
       (is (= 4 k) "intercept, one common slope, a deviation per group")
-      (is (< (Math/abs (- (aget c 0) 8.0)) 1e-12) "the common part discounted")
-      (is (< (Math/abs (- (aget c (+ (* 2 k) 2)) 0.01)) 1e-12) "a deviation held at tau^2"))))
+      (is (< (Math/abs (- (c 0) 8.0)) 1e-12) "the common part discounted")
+      (is (< (Math/abs (- (c (+ (* 2 k) 2)) 0.01)) 1e-12) "a deviation held at tau^2"))))
 
 (deftest pooled-slopes-need-a-group-in-range
   (is (thrown? clojure.lang.ExceptionInfo
@@ -414,11 +415,10 @@
   (is (thrown? clojure.lang.ExceptionInfo (d/averaged (good-and-noisy) {:forget 1.0 :weighting {:rule :temper}}))))
 
 (deftest held-coefficients-are-not-discounted
-  (let [st (d/step (d/logistic {:mean [0 0 0] :var [4 1 1] :discount 0.5 :hold [2]}) [])
-        ^doubles c (:c st)]
-    (is (< (Math/abs (- (aget c 0) 8.0)) 1e-12) "the intercept discounted")
-    (is (< (Math/abs (- (aget c 4) 2.0)) 1e-12))
-    (is (< (Math/abs (- (aget c 8) 1.0)) 1e-12) "a held slope keeps its variance"))
+  (let [c (:c (d/step (d/logistic {:mean [0 0 0] :var [4 1 1] :discount 0.5 :hold [2]}) []))]
+    (is (< (Math/abs (- (c 0) 8.0)) 1e-12) "the intercept discounted")
+    (is (< (Math/abs (- (c 4) 2.0)) 1e-12))
+    (is (< (Math/abs (- (c 8) 1.0)) 1e-12) "a held slope keeps its variance"))
   (testing "an empty input held settles nearer zero than one that drifts"
     (let [g (m/rng-mixed 41)
           periods (vec (repeatedly 200 #(vec (for [_ (range 20)]
@@ -637,7 +637,7 @@
                     (cond-> {:x [1.0 w] :y (< (m/next-double! g) (m/expit (+ -1.0 z)))}
                       shared (assoc :shared [t 0.0 (* s s)])))))))))
 
-(defn- coef-var [state i] (aget ^doubles (:c state) (+ (* i (:k state)) i)))
+(defn- coef-var [state i] ((:c state) (+ (* i (:k state)) i)))
 
 (deftest a-shared-effect-counts-a-period-once-for-time-common-inputs
   (let [fresh (d/logistic {:mean [0.0 0.0] :var [4.0 1.0] :discount 1.0})
@@ -854,7 +854,7 @@
   "A model of `type` with means `mean` and covariance `c` (no discount)."
   [type mean c]
   (assoc ((if (= :poisson type) d/poisson d/logistic) {:mean mean :var (map #(get-in c [% %]) (range (count mean))) :discount 1.0})
-         :c (double-array (apply concat c))))
+         :c (vec (apply concat c))))
 
 (defn- scaled [s c] (mapv (fn [r] (mapv #(* s (double %)) r)) c))
 
@@ -1194,3 +1194,113 @@
             expected (Math/log (+ (* wa (Math/exp -1.0)) (* wb (Math/exp (- (Math/E))))))]
         (is (= {:a wa :b wb} (:w avg)))
         (is (< (Math/abs (- expected (d/log-score avg [{:x [1.0] :y 0}]))) 1e-12))))))
+
+;;; Online state is EDN: :m a vector of k numbers, :c a flat row-major
+;;; vector of k*k, :sv a vector of k when present, in every nested state
+;;; too (an average's models and synthesis, an issued state), so a state
+;;; prints and reads back as itself and nothing in it is a Java array.
+
+(defn- edn-same?
+  "The state prints and reads back as itself."
+  [state]
+  (= state (edn/read-string (pr-str state))))
+
+(defn- state-is-edn?
+  "Every model in `x` (a model; an average with its :models and :synth; a
+  map of models, as `issue-state`) carries :m as a vector of k numbers, :c
+  as a vector of k*k and :sv, when there is one, as a vector of k."
+  [x]
+  (letfn [(ok? [st]
+        (and (vector? (:m st)) (= (count (:m st)) (:k st)) (every? number? (:m st))
+             (vector? (:c st)) (= (count (:c st)) (* (:k st) (:k st))) (every? number? (:c st))
+             (or (nil? (:sv st)) (and (vector? (:sv st)) (= (count (:sv st)) (:k st))))))]
+(cond
+  (:models x) (and (every? ok? (vals (:models x))) (or (nil? (:synth x)) (ok? (:synth x))))
+  (:type x) (ok? x)
+  :else (every? ok? (vals x)))))
+
+(deftest a-model-s-state-is-edn-at-construction-and-after-steps
+  (let [period (vec (rows (m/rng 5) 30 [0.5 1.0 0.0]))
+    ;; a pooled model reads its group from x's third entry: 0 or 1
+    pooled-period (mapv #(update % :x (fn [[a b c]] [a b (if (pos? c) 1 0)])) period)
+    linear-period (mapv (fn [{:keys [x y]}] {:x x :y (+ (second x) (if y 0.5 -0.5))}) period)
+    ;; a count from the rate exp(x[2] / 2), the model's true mean
+    poisson-period (mapv (fn [{:keys [x]}] {:x x :y (long (Math/round (Math/exp (* 0.5 (nth x 2)))))}) period)
+    tau2 (* 0.1 0.1)
+    models {:logistic (d/logistic {:mean [0.0 1.0 -1.0] :var [4.0 1.0 0.5] :discount 0.99})
+            :poisson (d/poisson {:mean [0.0 0.5] :var [4.0 1.0] :discount 0.98 :inputs [0 2]})
+            :linear (d/linear {:mean [1.0 2.0] :var [9.0 4.0] :discount 0.95 :s0 0.5 :n0 2.0})
+            :pooled (d/logistic {:mean [0.0 1.0] :var [4.0 1.0] :discount 0.9 :inputs [0 1]
+                                 :by {:index 2 :groups 2 :slopes [1] :tau 0.1}})
+            :grouped (d/logistic {:mean [0.0 0.0 0.0] :var [4.0 1.0 1.0] :discount 0.99
+                                  :group-shrink {:groups [[1 2]] :tau 0.2}})
+            :held (d/logistic {:mean [0.0 1.0] :var [4.0 1.0] :discount 0.9 :hold [0]})}]
+;; the construction values as vectors: the variances on c's diagonal
+;; (row-major), sv 1 for a held or pooled coefficient and 1/sqrt(delta)
+;; otherwise, each group's deviation with variance tau^2
+(is (= [0.0 1.0 -1.0] (:m (models :logistic))))
+(is (= [4.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.5] (:c (models :logistic))))
+(is (= [1.0 (/ 1.0 (Math/sqrt 0.9))] (:sv (models :held))))
+(is (= [0.0 1.0 0.0 0.0] (:m (models :pooled))))
+(is (= [4.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 tau2 0.0 0.0 0.0 0.0 tau2] (:c (models :pooled))))
+(is (= [(/ 1.0 (Math/sqrt 0.9)) (/ 1.0 (Math/sqrt 0.9)) 1.0 1.0] (:sv (models :pooled))))
+(doseq [[name mdl] models
+        :let [rows (case name :pooled pooled-period :linear linear-period :poisson poisson-period period)
+              path (reductions d/step mdl (repeat 4 rows))]]
+  (testing (str name)
+    (doseq [st path]
+      (is (state-is-edn? st) "vectors of k, k*k and k numbers")
+      (is (edn-same? st) "prints and reads back as itself"))))))
+
+(deftest an-average-s-state-is-edn-under-every-rule
+  (let [models {:a (d/logistic {:mean [0.0 1.0 0.0] :var [4.0 1.0 1.0] :discount 0.99})
+            :b (d/logistic {:mean [0.0 0.0 1.0] :var [4.0 1.0 1.0] :discount 0.99})}
+    period (vec (rows (m/rng 11) 30 [0.5 1.0 0.0]))
+    rules [nil
+           {:rule :evidence :base :a :scale 0.005 :parents {:b :a}}
+           {:rule :temper :power 0.5}
+           {:rule :stack :rate 0.05 :floor 0.02}
+           {:rule :synth :discount 0.99 :var 1.0}]]
+(doseq [weighting rules
+        :let [avg (d/averaged models (cond-> {:forget 0.95} weighting (assoc :weighting weighting)))]
+        st (reductions d/step avg (repeat 3 period))]
+  (testing (pr-str weighting)
+    (is (state-is-edn? st))
+    (is (edn-same? st))
+    (when (= :synth (:rule weighting))
+      (is (state-is-edn? (:synth st)) "the synthesis is a linear state")
+      (is (edn-same? (:synth st))))))))
+
+(deftest issued-predictives-and-issue-states-are-edn
+  (let [g (m/rng 12)
+    mk (fn [] (d/logistic {:mean [0.0 0.0 0.0] :var [4.0 1.0 1.0] :discount 0.99}))
+    avg (d/averaged {:a (mk) :b (mk)} {:forget 0.99 :evidence-at :issue-joint})
+    period (vec (rows g 20 [0.5 1.0 0.0]))
+    issue (fn [st r] (assoc r :issued (d/issued st (:x r) 0.0) :issue-state (d/issue-state st)))
+    st (d/step avg (mapv (partial issue avg) period))
+    lin (d/step (d/averaged {:a (d/linear {:mean [0.0] :var [1.0] :discount 0.99})} {:forget 1.0})
+                (mapv (fn [{:keys [x y]}] {:x x :y (+ (second x) (if y 0.5 -0.5))}) (vec (rows g 10 [0.5 1.0 0.0]))))]
+(is (edn-same? (d/issued avg [1.0 0.5 -0.5] 0.0)))
+(is (edn-same? (d/issued lin [1.0 0.5] 0.0)))
+(is (state-is-edn? (d/issue-state avg)))
+(is (edn-same? (d/issue-state avg)))
+(is (edn-same? (first (mapv (partial issue avg) period))) "a row carrying its issued forecast and issue state")
+(is (state-is-edn? st))
+(is (edn-same? st))
+(is (state-is-edn? lin))
+(is (edn-same? lin))))
+
+(deftest coupled-states-are-edn
+  (let [a (d/logistic {:mean [0.0 1.0] :var [4.0 1.0] :discount 0.99})
+    b (d/poisson {:mean [0.5 -1.0] :var [4.0 1.0] :discount 0.99})
+    [a' b'] (d/couple a b {:indices [0 1] :strength 0.5})]
+(is (state-is-edn? a'))
+(is (edn-same? a'))
+(is (state-is-edn? b'))
+(is (edn-same? b'))
+;; equal variances, so equal precisions p, and strength 1/2: each mean
+;; moves by w = (p/2) / (p + p/2) = 1/3 of its gap to the other's
+(is (close? [(/ 1.0 6.0) (/ 1.0 3.0)] (:m a') 1e-12))
+(is (close? [(/ 1.0 3.0) (/ -1.0 3.0)] (:m b') 1e-12))
+(is (= (:c a) (:c a')) "the variances stay")
+(is (= (:c b) (:c b')))))

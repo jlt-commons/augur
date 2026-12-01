@@ -55,6 +55,20 @@
       (throw (ex-info "augur.dynamic: :by needs groups > 0, slopes among the model's coefficients and a positive tau each" by)))
     {:index (long index) :groups (long groups) :slopes slopes :tau taus :base k}))
 
+(defn- flat-covariance
+  "The covariance as a flat row-major vector of k*k: the variances on the
+  diagonal, 0 elsewhere."
+  [k var]
+  (vec (for [i (range k) j (range k)] (if (= i j) (double (nth var i)) 0.0))))
+
+(defn- discount-scales
+  "Per coefficient, the scale its variance is multiplied by each period:
+  1 for a held or pooled coefficient, 1/sqrt(delta) otherwise (the
+  variance then grows by 1/delta)."
+  [k k0 hold discount]
+  (let [held (set (map long hold))]
+    (vec (for [i (range k)] (if (or (>= i k0) (held i)) 1.0 (/ 1.0 (Math/sqrt (double discount))))))))
+
 (defn- model [kind {:keys [mean var discount inputs by hold group-shrink] :as opts}]
   (need kind {:mean mean :var var :discount discount})
   (when group-shrink
@@ -73,10 +87,11 @@
         devs (when by (for [_ (range (:groups by)) t (:tau by)] t))
         mean (concat (map double mean) (map (constantly 0.0) devs))
         var (concat (map double var) (map #(* % %) devs))
-        k (count mean)
-        c (double-array (* k k))]
-    (dotimes [i k] (aset c (+ (* i k) i) (double (nth var i))))
-    (cond-> {:type kind :k k :m (double-array mean) :c c
+        k (count mean)]
+    ;; the state is EDN: :m a vector of k numbers, :c a flat row-major
+    ;; vector of k*k (the variances on its diagonal), :sv a vector of k;
+    ;; arrays are made from them inside the numerics and never kept
+    (cond-> {:type kind :k k :m (vec mean) :c (flat-covariance k var)
              :discount (double discount) :inputs (some-> inputs vec)}
       by (assoc :by by)
       group-shrink (assoc :gshrink {:groups (mapv #(mapv long %) (:groups group-shrink))
@@ -86,9 +101,7 @@
       ;; slopes are held (a discount on them would dissolve the pooling),
       ;; as is every coefficient in :hold
       (or by (seq hold))
-      (assoc :sv (let [held (set (map long hold))]
-                   (double-array (for [i (range k)]
-                                   (if (or (>= i k0) (held i)) 1.0 (/ 1.0 (Math/sqrt (double discount)))))))))))
+      (assoc :sv (discount-scales k k0 hold discount)))))
 
 (defn logistic
   "A dynamic logistic regression for binary outcomes. Options above, and
@@ -158,15 +171,23 @@
   [^doubles mm ^doubles c ^long k ^doubles x ^double offset ^double scale]
   (moments* mm c k x offset scale nil))
 
+(defn- ahead*
+  "[f q]: the linear predictor's moments for the picked inputs x under the
+  state's mean and covariance as arrays, the covariance discounted as
+  `step` will (through sv, when the state has one)."
+  [^doubles mm ^doubles c ^long k ^double discount sv ^doubles x ^double offset]
+  (if sv
+    (moments* mm c k x offset 1.0 sv)
+    (moments mm c k x offset (/ 1.0 discount))))
+
 (defn- ahead
   "[f q]: the linear predictor's moments for the picked inputs x in the
   coming period, the state's covariance discounted as `step` will."
   [{:keys [m c k discount sv]} x offset]
-  (if sv
-    (moments* m c k x (double offset) 1.0 sv)
-    (moments m c k x (double offset) (/ 1.0 (double discount)))))
+  (ahead* (double-array m) (double-array c) (long k) (double discount)
+          (when sv (double-array sv)) x (double offset)))
 
-(defn means "The coefficients' posterior means." [state] (vec (:m state)))
+(defn means "The coefficients' posterior means." [state] (:m state))
 
 (defn slopes
   "A model with pooled slopes (:by): each group's slopes, the common part
@@ -176,7 +197,7 @@
         mm (:m state)]
     (vec (for [g (range groups)]
            (vec (for [[i j] (map-indexed vector ss)]
-                  (+ (aget ^doubles mm (long j)) (aget ^doubles mm (+ base (* g (count ss)) i)))))))))
+                  (+ (mm (long j)) (mm (+ base (* g (count ss)) i)))))))))
 
 (defn- predict-one ^double [{:keys [type] :as state} x offset]
   (let [[f q] (ahead state x (double (or offset 0.0)))]
@@ -230,7 +251,7 @@
             (dotimes [j k]
               (aset c (+ (* i k) j) (- (aget c (+ (* i k) j)) (* (aget cx i) (aget cx j) shrink))))))))))
 
-(declare step-averaged step-averaged* predict-averaged step-posterior pooled-moments pooled? shared-score log-score)
+(declare step-averaged step-averaged* predict-averaged step-posterior pooled-moments pooled? shared-score log-score from-moments)
 
 (defn predict
   "The probability of the outcome (logistic), the expected count
@@ -312,6 +333,43 @@
         top (apply max ls)]
     (+ top (Math/log (reduce + (map #(Math/exp (- % top)) ls))))))
 
+(defn- averaged-log-score
+  "The log predictive of `rows` under an average, each row as its kind
+  scores it: a linear average's the mixture's density; a logistic one's
+  its probability; a Poisson one's the mixture of the members' predictive
+  probabilities, each member's uncertainty included, whatever the
+  weighting rule (a pooled average, :evidence or :synth, pools the
+  members' linear predictors for its forecast, but is still scored as the
+  members with their weights)."
+  [state rows]
+  (reduce + (for [{:keys [x y w o]} rows
+                  :let [w (double (or w 1.0))
+                        o (double (or o 0.0))]]
+              (case (:kind state)
+                :linear (* w (mixture-log-score state x y o))
+                :logistic (let [p (predict state x o)]
+                            (* w (Math/log (Math/max 1e-300 (if (event? y) p (- 1.0 p))))))
+                :poisson (* w (mixture-log-score state x y o))))))
+
+(defn- model-log-score
+  "The log predictive of `rows` under one model as it stands, each row
+  against the same state: the state's vectors become arrays once, for all
+  the rows."
+  [state rows]
+  (let [{:keys [type k discount sv s n]} state
+        mm (double-array (:m state))
+        c (double-array (:c state))
+        sv (when sv (double-array sv))]
+    (reduce + (for [{:keys [x y w o]} rows
+                    :let [w (double (or w 1.0))
+                          o (double (or o 0.0))
+                          [f q] (ahead* mm c (long k) (double discount) sv (pick state x) o)]]
+                (case type
+                  :logistic (let [p (from-moments :logistic f q)]
+                              (* w (Math/log (Math/max 1e-300 (if (event? y) p (- 1.0 p))))))
+                  :poisson (* w (poisson-log-predictive f q (double y)))
+                  :linear (* w (linear-log-density (double y) f (+ (double q) s) n)))))))
+
 (defn log-score
   "The log predictive probability of `rows` under the state before it
   learns from them (a period's evidence for the state), the coefficients'
@@ -323,32 +381,19 @@
   weighting rule: a pooled average (:evidence or :synth) forecasts one
   predictive, but is still scored as its members with their weights."
   [state rows]
-  (if (and (not= :averaged (:type state)) (some :shared rows))
+  (cond
+    (and (not= :averaged (:type state)) (some :shared rows))
     (shared-score (:type state) rows
                   #(log-score state [(dissoc % :shared)])
                   (fn [{:keys [x o]}] (let [[f q] (ahead state (pick state x) (double (or o 0.0)))] {:f f :q q})))
-  (reduce + (for [{:keys [x y w o]} rows
-                  :let [w (double (or w 1.0))
-                        o (double (or o 0.0))]]
-              (if (= :averaged (:type state))
-                (case (:kind state)
-                  ;; the mixture's density
-                  :linear (* w (mixture-log-score state x y o))
-                  :logistic (let [p (predict state x o)]
-                              (* w (Math/log (Math/max 1e-300 (if (event? y) p (- 1.0 p))))))
-                  ;; the mixture of the members' predictive probabilities, each
-                  ;; member's uncertainty included, whatever the weighting rule:
-                  ;; a pooled average (:evidence or :synth) pools the members'
-                  ;; linear predictors for its forecast, but is still scored as
-                  ;; the members with their weights
-                  :poisson (* w (mixture-log-score state x y o)))
-                (case (:type state)
-                  :logistic (let [p (predict state x o)]
-                              (* w (Math/log (Math/max 1e-300 (if (event? y) p (- 1.0 p))))))
-                  :poisson (let [[f q] (ahead state (pick state x) o)]
-                             (* w (poisson-log-predictive f q (double y))))
-                  :linear (let [[f q] (ahead state (pick state x) o)]
-                            (* w (linear-log-density (double y) f (+ q (:s state)) (:n state))))))))))
+    (= :averaged (:type state)) (averaged-log-score state rows)
+    :else (model-log-score state rows)))
+
+(defn- from-arrays
+  "The state carrying the arrays' values: :m and :c back as vectors, the
+  arrays being the numerics' working copies."
+  [state ^doubles mm ^doubles c]
+  (assoc state :m (vec mm) :c (vec c)))
 
 (defn- linear-step
   "[state log-evidence] of a linear model after `rows`, its mean `mm` and
@@ -359,7 +404,7 @@
   (let [k (long (:k state))]
     (loop [rows (seq rows) s (double (:s state)) n (double (:n state)) ll 0.0]
       (if-not rows
-        [(assoc state :m mm :c c :s s :n n) ll]
+        [(assoc (from-arrays state mm c) :s s :n n) ll]
         (let [{:keys [x y w o]} (first rows)
               x (pick state x) w (double (or w 1.0))
               [f q] (moments mm c k x (double (or o 0.0)) 1.0)
@@ -379,13 +424,17 @@
                 (aset c (+ (* i k) j) (* r (- (aget c (+ (* i k) j)) (/ (* (aget cx i) (aget cx j)) big-q))))))
             (recur (next rows) s' n' ll)))))))
 
-(defn- discounted [state]
+(defn- discounted
+  "The state's mean and covariance as fresh arrays, the covariance
+  discounted for the coming period (by each coefficient's :sv scale when
+  the state has one, by 1/delta otherwise): what the updates mutate."
+  [state]
   (let [{:keys [k discount sv]} state
         k (long k)
-        mm (aclone ^doubles (:m state))
-        ^doubles c (aclone ^doubles (:c state))]
+        mm (double-array (:m state))
+        ^doubles c (double-array (:c state))]
     (if sv
-      (let [^doubles sv sv]
+      (let [^doubles sv (double-array sv)]
         (dotimes [i k] (dotimes [j k] (aset c (+ (* i k) j) (* (aget c (+ (* i k) j)) (aget sv i) (aget sv j))))))
       (dotimes [i (* k k)] (aset c i (/ (aget c i) discount))))
     [mm c]))
@@ -562,11 +611,11 @@
         (first (linear-step state mm c rows))
         (some :shared rows)
         (do (step-shared! state mm c rows)
-            (assoc state :m mm :c c))
+            (from-arrays state mm c))
         :else
         (do (doseq [{:keys [x y w o]} rows]
               (update-row! type mm c k (pick state x) y (double (or w 1.0)) (double (or o 0.0))))
-            (assoc state :m mm :c c))))))
+            (from-arrays state mm c))))))
 
 (defn- check-weighting
   "The :weighting names a rule with what it needs: :evidence a :base among
@@ -1126,7 +1175,7 @@
     (let [[xs qs] (synth-inputs avg x offset)
           theta (:m synth)
           {:keys [f q]} (predictive synth xs 0.0)]
-      {:f f :q (+ (double q) (reduce + 0.0 (map-indexed (fn [i qk] (let [t (aget ^doubles theta (inc i))] (* t t (double qk)))) qs)))})))
+      {:f f :q (+ (double q) (reduce + 0.0 (map-indexed (fn [i qk] (let [t (theta (inc i))] (* t t (double qk)))) qs)))})))
 
 (defn- flattened
   "The weights `w` flattened by `forget`, toward the prior's shares when
@@ -1270,15 +1319,15 @@
   coupling."
   [a b {:keys [indices strength]}]
   (need :couple {:indices indices :strength strength})
-  (let [k (:k a)
-        ma (aclone ^doubles (:m a)) mb (aclone ^doubles (:m b))
-        ^doubles ca (:c a) ^doubles cb (:c b)
+  (let [k (long (:k a))
+        ma (double-array (:m a)) mb (double-array (:m b))
+        ^doubles ca (double-array (:c a)) ^doubles cb (double-array (:c b))
         s (double strength)]
     (doseq [i indices]
       (let [i (long i)
             pa (/ 1.0 (Math/max 1e-12 (aget ca (+ (* i k) i))))
             pb (/ 1.0 (Math/max 1e-12 (aget cb (+ (* i k) i))))
-            a0 (aget ^doubles (:m a) i) b0 (aget ^doubles (:m b) i)]
+            a0 (aget ^doubles ma i) b0 (aget ^doubles mb i)]
         (aset ma i (+ a0 (* (/ (* s pb) (+ pa (* s pb))) (- b0 a0))))
         (aset mb i (+ b0 (* (/ (* s pa) (+ pb (* s pa))) (- a0 b0))))))
-    [(assoc a :m ma) (assoc b :m mb)]))
+    [(assoc a :m (vec ma)) (assoc b :m (vec mb))]))
