@@ -15,18 +15,44 @@
   ^double [^double a ^double b]
   (m/log-beta a b))
 
+(def ^:private max-terms
+  "The most terms any series or continued fraction here may take before it
+  is declared unconverged: a fraction of a second, enough for shapes up to
+  about 6e13 (the beta fraction near its mean) or 3e10 (the gamma series)."
+  2000000)
+
+(defn- unconverged
+  "The ex-info a series or fraction throws when it has not converged within
+  `terms`: its partial value is not the function, and returning it silently
+  read I_1/2(1e8, 1e8) as 0.50013."
+  [what terms data]
+  (ex-info (str "augur.special/" what ": did not converge within " terms " terms")
+           (assoc data :terms terms)))
+
+(defn- gamma-series-terms
+  "The terms P's series may take: its terms x^n / (a+1)...(a+n) fall like
+  e^(-n^2 / 2a) where x is near a, the slowest case, so 1e-16 is reached by
+  n = 8.6 sqrt(a); 1000 at least, as before."
+  ^long [^double a]
+  (long (min max-terms (+ 1000.0 (* 12.0 (Math/sqrt a))))))
+
 (defn- gamma-series
-  "P(a, x) by its series, for x < a + 1."
+  "P(a, x) by its series, for x < a + 1. Throws once it has taken
+  `gamma-series-terms` without converging."
   ^double [^double a ^double x]
-  (loop [n 1 term (/ 1.0 a) sum (/ 1.0 a)]
-    (if (or (> n 1000) (< (Math/abs term) (* (Math/abs sum) 1e-16)))
-      (* sum (Math/exp (- (* a (Math/log x)) x (m/log-gamma a))))
-      (let [term (* term (/ x (+ a n)))] (recur (inc n) term (+ sum term))))))
+  (let [cap (gamma-series-terms a)]
+    (loop [n 1 term (/ 1.0 a) sum (/ 1.0 a)]
+      (cond
+        (< (Math/abs term) (* (Math/abs sum) 1e-16))
+        (* sum (Math/exp (- (* a (Math/log x)) x (m/log-gamma a))))
+        (> n cap) (throw (unconverged "gamma-p" cap {:a a :x x}))
+        :else (let [term (* term (/ x (+ a n)))] (recur (inc n) term (+ sum term)))))))
 
 (defn- gamma-cf
-  "Q(a, x) by Lentz's continued fraction, for x >= a + 1."
+  "Q(a, x) by Lentz's continued fraction, for x >= a + 1. Throws once it
+  has taken `gamma-series-terms` without converging."
   ^double [^double a ^double x]
-  (let [tiny 1e-300]
+  (let [tiny 1e-300 cap (gamma-series-terms a)]
     (loop [i 1 b (+ x 1.0 (- a)) c (/ 1.0 tiny) d (/ 1.0 (+ x 1.0 (- a))) h (/ 1.0 (+ x 1.0 (- a)))]
       (let [an (* (- i) (- i a))
             b (+ b 2.0)
@@ -34,9 +60,10 @@
             c (let [c (+ b (/ an c))] (if (< (Math/abs c) tiny) tiny c))
             del (* d c)
             h (* h del)]
-        (if (or (> i 1000) (< (Math/abs (- del 1.0)) 1e-16))
-          (* h (Math/exp (- (* a (Math/log x)) x (m/log-gamma a))))
-          (recur (inc i) b c d h))))))
+        (cond
+          (< (Math/abs (- del 1.0)) 1e-16) (* h (Math/exp (- (* a (Math/log x)) x (m/log-gamma a))))
+          (> i cap) (throw (unconverged "gamma-q" cap {:a a :x x}))
+          :else (recur (inc i) b c d h))))))
 
 (defn gamma-p
   "The regularized lower incomplete gamma P(a, x): its series below a + 1,
@@ -98,10 +125,18 @@
                 u (* e (Math/sqrt (* 2.0 Math/PI)) (Math/exp (/ (* x x) 2.0)))]
             (- x (/ u (+ 1.0 (/ (* x u) 2.0)))))))
 
+(defn- beta-cf-terms
+  "The terms the incomplete beta's fraction may take: near the mean it needs
+  about 4.5 (a + b)^(1/3) of them (measured: 116 at a = b = 1e4, 2282 at
+  1e8, 45243 at 1e12), so 50 (a + b)^(1/3), and 1000 at least, as before."
+  ^long [^double a ^double b]
+  (long (min max-terms (max 1000.0 (* 50.0 (Math/cbrt (+ a b)))))))
+
 (defn- beta-cf
-  "The continued fraction of the regularized incomplete beta (NR 6.4)."
+  "The continued fraction of the regularized incomplete beta (NR 6.4).
+  Throws once it has taken `beta-cf-terms` without converging."
   ^double [^double a ^double b ^double x]
-  (let [tiny 1e-300
+  (let [tiny 1e-300 cap (beta-cf-terms a b)
         qab (+ a b) qap (+ a 1.0) qam (- a 1.0)
         fix (fn [^double v] (if (< (Math/abs v) tiny) tiny v))
         d0 (/ 1.0 (fix (- 1.0 (/ (* qab x) qap))))]
@@ -116,7 +151,10 @@
             c (fix (+ 1.0 (/ aa c)))
             del (* d c)
             h (* h del)]
-        (if (or (> mm 1000) (< (Math/abs (- del 1.0)) 1e-16)) h (recur (inc mm) c d h))))))
+        (cond
+          (< (Math/abs (- del 1.0)) 1e-16) h
+          (> mm cap) (throw (unconverged "beta-inc" cap {:a a :b b :x x}))
+          :else (recur (inc mm) c d h))))))
 
 (defn beta-inc
   "The regularized incomplete beta I_x(a, b)."

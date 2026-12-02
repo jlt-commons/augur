@@ -88,3 +88,26 @@
   (is (= Double/NEGATIVE_INFINITY (sp/phi-inv 0.0)))
   (is (Double/isNaN (double (sp/phi-inv -0.1))))
   (is (Double/isNaN (double (sp/phi-inv 1.1)))))
+
+;; --- PR #2 review regressions ---------------------------------------------------------------------
+
+(deftest the-continued-fractions-converge-for-large-shapes
+  ;; The fractions and the series stopped after 1000 terms and returned what
+  ;; they had: I_1/2(1e8, 1e8), exactly 1/2 by symmetry, read 0.50013, and
+  ;; P(1e8, 1e8), 1/2 + 1/(3 sqrt(2 pi a)) to O(1/a), read 0.0399. The front
+  ;; factor exp(-ln B(a, b) + ...) carries the rounding of log-gammas near
+  ;; 3.6e9, whose ulp is 5e-7, so at these shapes the value is good to about
+  ;; 1e-6, not to the last digit (measured: 1.2e-7 and 1.3e-7 off).
+  (is (close? 0.5 (sp/beta-inc-at-logit 1e8 1e8 0.0) 1e-6))
+  (is (close? 0.5 (sp/beta-inc 1e8 1e8 0.5) 1e-6))
+  (is (close? 1.0 (+ (sp/beta-inc-at-logit 1e8 1e8 0.0) (sp/beta-sf-at-logit 1e8 1e8 0.0)) 2e-6))
+  (is (close? (+ 0.5 (/ 1.0 (* 3.0 (Math/sqrt (* 2.0 Math/PI 1e8))))) (sp/gamma-p 1e8 1e8) 1e-6))
+  (is (close? 1.0 (+ (sp/gamma-p 1e8 1e8) (sp/gamma-q 1e8 1e8)) 1e-12))
+  ;; just above a + 1 Q is the continued fraction's: P(a, a + 1) is P(a, a)
+  ;; plus about one unit of the density at its peak, 1 / sqrt(2 pi a)
+  (is (close? (+ 0.5 (/ 1.0 (* 3.0 (Math/sqrt (* 2.0 Math/PI 1e8)))) (/ 1.0 (Math/sqrt (* 2.0 Math/PI 1e8))))
+              (- 1.0 (sp/gamma-q 1e8 (+ 1e8 1.0))) 1e-6)
+      "the continued-fraction side, just above a + 1")
+  (testing "a fraction that cannot converge says so instead of returning a partial value"
+    (is (thrown-with-msg? Exception #"did not converge" (sp/beta-inc 1e30 1e30 0.5)))
+    (is (thrown-with-msg? Exception #"did not converge" (sp/gamma-p 1e30 1e30)))))
