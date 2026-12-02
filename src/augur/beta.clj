@@ -99,10 +99,12 @@
   "How far below its peak Beta(a, b)'s logit-space density may have fallen
   for its cdf still to be read from `augur.special/beta-logit-cdf`: the
   table's relative error is a few 1e-14 up to a fall of 10 and 2e-11 at 15
-  (measured against closed forms over seven shapes), while `beta-inc`'s is
-  (a + b) . 3e-15 through the body, 1.6e-9 at a + b = 1e6, and about 1e-14
-  in a deep tail. Beyond it the table's error grows like e^drop, so there
-  `beta-inc` is the better of the two, and the switch costs no more than
+  (measured against closed forms over seven shapes), while
+  `augur.special/beta-inc-at-logit`'s is (a + b) . 3e-15 through the body,
+  1.6e-9 at a + b = 1e6, and a few 1e-14 in a deep tail, read at the logit
+  so that it stays relative where expit(w) has underflowed. Beyond it the
+  table's error grows like e^drop, so there `beta-inc-at-logit` is the
+  better of the two, and the switch costs no more than
   the table's floor: the two agree at the edge to within `beta-logit-noise`
   of B, absolute, where G_B is already small."
   15.0)
@@ -116,15 +118,22 @@
   normalized cumulative table `augur.special/beta-logit-cdf`, built on
   first use and exact to a few 1e-14 relative there, which a near-balanced
   pair needs (Beta(1e6, 1) against Beta(999999, 1) is a / (a + c) exactly,
-  and `beta-inc` at c = 1e6 moves it by 6e-10); beyond that range from the
-  regularized incomplete beta itself, `augur.special/beta-inc` at expit(w),
-  which keeps a deep tail's relative accuracy (a Beta(5, 1) cdf of 2.9e-20
-  agrees with x^5 to 1e-15) where the table's leaves are under its floor.
-  A's density is integrated against it by adaptive bisection over the
-  range holding all but e^-40 of A (`augur.special/adaptive-integral`: a
-  10-point Gauss-Legendre rule, a panel accepted once its halves agree with
-  it to 1e-13 relative or after 50 cuts), and the result is divided by A's
-  mass over the same range, which cancels any error in ln B(a, b).
+  and the incomplete beta at c = 1e6 moves it by 6e-10); beyond that range
+  from the regularized incomplete beta read at the logit,
+  `augur.special/beta-inc-at-logit` (x = σ(w) with its front factor and
+  fraction taken from ln x, never from x), which keeps a deep tail's
+  relative accuracy where the table's leaves are under its floor and
+  where expit(w) has underflowed to 0 (a Beta(5, 1) cdf of 1.4e-87 at
+  -40 agrees with x^5 to 3e-14; a Beta(0.02, 1) cdf at -800 is
+  1.1253517471925908e-7, e^-16 to the last digit, where expit(-800) is
+  0). A's density is integrated against it by adaptive bisection over the
+  range holding all but e^-40 of A, split at A's mode
+  (`augur.special/adaptive-integral`: a 10-point Gauss-Legendre rule, a
+  panel kept once its halves agree with it to within max(`beta-logit-noise`
+  of A times its half's mass, that noise read at the panel's mid times the
+  panel's mass), when rounding-limited, after 50 cuts, when its mass is
+  sub-normal, or at 20000 leaves per half), and the result is divided by
+  A's mass over the same range, which cancels any error in ln B(a, b).
 
   Returns a finite double in [0, 1]. Arms too far apart for their ranges to
   touch give exactly 0 or 1; the same posterior against itself gives exactly
@@ -149,7 +158,7 @@
                 cdf-b (fn [^double w]
                         (if (<= clo w chi)
                           (sp/beta-logit-cdf-at @table-b w)
-                          (sp/beta-inc ab bb (m/expit w))))]
+                          (sp/beta-inc-at-logit ab bb w)))]
             (m/clamp 0.0 1.0
                      (/ (sp/adaptive-integral
                         (fn [^double w] (* (g-a w) (cdf-b w)))

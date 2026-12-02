@@ -54,3 +54,37 @@
     (is (close? 2.0 (int (constantly 1.0)) 1e-14))
     (is (close? (/ 2.0 3.0) (int #(* % %)) 1e-14))
     (is (close? (/ 2.0 9.0) (int #(Math/pow % 8)) 1e-14) "degree 2n - 1 = 9 and below")))
+
+;; --- whole-branch review regressions: small shapes, deep tails, NaN -------------------------------
+
+(deftest the-logit-density-is-finite-for-small-shapes-everywhere
+  ;; Beta(a, 1)'s logit density is a ln σ(w) + ln σ(-w) + a w - ln a, all of
+  ;; it finite; the D in its form used to read log 0 at -800 against a mode
+  ;; near -4, an infinite density and NaN comparisons. Pinned against the
+  ;; closed form: for b = 1, ln g(w) = a ln σ(w) + ln σ(-w) = (a + 1) ln σ(w) - w
+  ;; (since ln σ(-w) = ln σ(w) - w), so the drop below the mode is
+  ;; (a + 1)(ln σ(w) - ln σ(w*)) - (w - w*), each ln σ by its stable branch.
+  (doseq [[a b w] [[0.01 1.0 -4004.6] [0.01 1.0 -2000.0] [0.02 1.0 -800.0] [0.001 1.0 -8000.0]
+                   [1.0 0.02 800.0] [3.0 7.0 -60.0] [3.0 7.0 60.0] [1e6 1.0 13.8] [0.5 0.5 0.0]]]
+    (let [g (sp/beta-logit-log-density a b w)
+          mode (sp/beta-logit-mode a b)]
+      (is (Double/isFinite (double g)) [a b w g "finite"])
+      (when (= b 1.0)
+        (let [ln-sigma (fn [t] (if (neg? t) (- t (Math/log1p (Math/exp t))) (- (Math/log1p (Math/exp (- t))))))
+              want (- (* (+ a 1.0) (- (ln-sigma w) (ln-sigma mode))) (- w mode))
+              got (- g (sp/beta-logit-log-density a b mode))]
+          (is (Double/isFinite (double want)) [a w want "the reference is finite"])
+          (is (<= (Math/abs (- got want)) (+ 1e-12 (* 1e-12 (Math/abs want))))
+              [a w g want got "Beta(a, 1): the drop below the mode is (a + 1)(ln σ(w) - ln σ(w*)) - (w - w*)"]))))))
+
+(deftest normal-tail-and-quantile-propagate-nan
+  ;; deferred from Task 8: the NaN cases `phi` already pins, for its tail and
+  ;; inverse
+  (is (Double/isNaN (double (sp/phi-sf Double/NaN))))
+  (is (Double/isNaN (double (sp/phi-inv Double/NaN))))
+  (is (= 0.0 (sp/phi-sf Double/POSITIVE_INFINITY)))
+  (is (= 1.0 (sp/phi-sf Double/NEGATIVE_INFINITY)))
+  (is (= Double/POSITIVE_INFINITY (sp/phi-inv 1.0)))
+  (is (= Double/NEGATIVE_INFINITY (sp/phi-inv 0.0)))
+  (is (Double/isNaN (double (sp/phi-inv -0.1))))
+  (is (Double/isNaN (double (sp/phi-inv 1.1)))))

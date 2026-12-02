@@ -131,6 +131,48 @@
         (/ (* front (beta-cf a b x)) a)
         (- 1.0 (/ (* front (beta-cf b a (- 1.0 x))) b))))))
 
+(declare log-sigma)
+
+(defn- beta-lower-at-logit
+  "I_x(a, b) for x = σ(w), w <= 0, to relative accuracy however deep the
+  lower tail: the front factor x^a (1-x)^b / B(a, b) from ln x = ln σ(w)
+  and ln(1 - x) = ln σ(-w) (`log-sigma`), never from x itself, which
+  underflows to 0 below w = -745 while x^a is still representable for a
+  small a (Beta(0.02, 1) at -800: 1.1e-7); and the continued fraction at
+  x, which is 1 to far beyond double precision once x has underflowed. The
+  switch between the fraction and its complement is Numerical Recipes';
+  the complement's argument 1 - x = σ(-w) is read there as expit(-w), not
+  as 1 - x."
+  ^double [^double a ^double b ^double w]
+  (let [x (m/expit w)
+        front (Math/exp (+ (- (m/log-beta a b))
+                          (* a (log-sigma w)) (* b (log-sigma (- w)))))]
+    (if (< x (/ (+ a 1.0) (+ a b 2.0)))
+      (/ (* front (beta-cf a b x)) a)
+      (- 1.0 (/ (* front (beta-cf b a (m/expit (- w)))) b)))))
+
+(defn beta-inc-at-logit
+  "The regularized incomplete beta I_x(a, b) at x = σ(w), read at the
+  logit: `beta-lower-at-logit` at or below 0, its mirror image above, so a
+  deep lower tail keeps its relative accuracy where x itself would
+  underflow. 0 at -inf, 1 at +inf, NaN for NaN; near 1 it is as resolved
+  as a double that close to 1 can be (`beta-sf-at-logit` for the upper
+  tail itself)."
+  ^double [^double a ^double b ^double w]
+  (cond
+    (Double/isNaN w) Double/NaN
+    (<= w 0.0) (beta-lower-at-logit a b w)
+    :else (- 1.0 (beta-lower-at-logit b a (- w)))))
+
+(defn beta-sf-at-logit
+  "1 - I_x(a, b) at x = σ(w), the upper tail, to relative accuracy however
+  deep: `beta-inc-at-logit` with the arms swapped and the logit negated."
+  ^double [^double a ^double b ^double w]
+  (cond
+    (Double/isNaN w) Double/NaN
+    (>= w 0.0) (beta-lower-at-logit b a (- w))
+    :else (- 1.0 (beta-lower-at-logit a b w))))
+
 (defn t-cdf
   "The cdf of Student's t with nu degrees of freedom."
   ^double [^double x ^double nu]
@@ -200,18 +242,26 @@
 (defn- log-sigma-diff
   "D = ln σ(t) - ln σ(t*) = ln[σ(t) / σ(t*)]: as log1p of σ(-t) (e^(t - t*) - 1),
   which keeps relative precision while that is small, wherever a density of
-  large parameters has mass; as ln of σ(t) + σ(-t) e^(t - t*), a sum of two
-  positives, once the first form's argument would approach -1; and from the
-  two log1p's past t - t* = 700, where expm1 overflows."
+  large parameters has mass; as the log-sum-exp of ln σ(t) and (t - t*) +
+  ln σ(-t), a sum of two positives each read as a log by `log-sigma`, once
+  the first form's argument would approach -1 (written in exponentials those
+  two terms overflow or underflow on their own: a Beta(0.01, 1) node at
+  -800 against its mode read log 0 here, an infinite density and a NaN
+  comparison); and as the difference of the two ln σ past t - t* = 700 or
+  t = 700, where expm1 or exp overflows: D is then above 699, or σ(t) is
+  within e^-700 of 1 and the other term carries D, so the subtraction
+  loses no digit of it."
   ^double [^double t ^double t*]
   (let [d (- t t*)]
-    (if (> d 700.0)
-      (- (Math/log1p (Math/exp (- t*))) (Math/log1p (Math/exp (- t))))
+    (if (or (> d 700.0) (> t 700.0))
+      (- (log-sigma t) (log-sigma t*))
       (let [p (/ (Math/expm1 d) (+ 1.0 (Math/exp t)))]
         (if (>= (+ 1.0 p) 1e-3)
           (Math/log1p p)
-          (Math/log (+ (/ 1.0 (+ 1.0 (Math/exp (- t))))
-                       (/ (Math/exp d) (+ 1.0 (Math/exp t))))))))))
+          (let [l (log-sigma t) l' (+ d (log-sigma (- t)))]
+            (if (>= l l')
+              (+ l (Math/log1p (Math/exp (- l' l))))
+              (+ l' (Math/log1p (Math/exp (- l l')))))))))))
 
 (defn- log-sigma-diff-sum
   "S = D(w, w*) + D(-w, -w*) = ln[(1 + cosh w*) / (1 + cosh w)]: near the
@@ -304,30 +354,38 @@
   (max 1e-15 (* 3e-19 (+ a b))))
 
 (defn adaptive-panels
-  "[lo mid hi left right depth] for each leaf of an adaptive bisection of
-  [u, v] under g: a 10-point Gauss-Legendre rule on the whole span and on
-  its two halves, a half kept once the two agree with the rule on the whole
-  span to within max(floor, `noise` of the panel), where `noise` is the
-  integrand's own relative rounding (a number, or a function of w when it
-  varies along the span, as a function of w) and the floor is
-  `noise` of the whole [u, v] or the `floor` given, the mass below which a
-  panel cannot move the whole. A panel is never kept merely for being
-  small: a rule's value on a steep panel underestimates its mass without
-  bound, so a panel the rule cannot resolve is cut, and a tail is resolved
-  relative to whatever floor it is given. A span is also kept whole once it
-  has been cut 50 times, when its mass is NaN or below the smallest normal
-  double (a panel whose mass has underflowed cannot be measured and is
-  negligible beside any panel that can), or when the leaf budget of 20000
-  is spent, which bounds every shape; the budget is never reached by a
-  shape whose leaves are counted in the hundreds. A panel is also kept
-  when it is rounding-limited: its halves disagree with it no less than
-  its parent's halves did with the parent, and by no more than 64 times
-  the rounding model, for cutting cannot resolve what is the samples'
-  rounding (measured: the density's own rounding sits at up to 36 times
-  its pointwise estimate, at a few points, Beta(5, 1) at w = -6.9 among
-  them), while a panel the rule cannot resolve improves by a large factor
-  with every cut and is never caught. Smooth integrands
-  converge in a handful of cuts per scale, tails included."
+  "[lo mid hi left right depth under-floor?] for each leaf of an adaptive
+  bisection of [u, v] under g: a 10-point Gauss-Legendre rule on the whole
+  span and on its two halves, a span kept whole once the two agree with
+  the rule on it to within max(floor, `noise` at the panel's mid times the
+  panel's mass), where `noise` is the integrand's own relative rounding (a
+  number, or a function of w when it varies along the span, read at the
+  panel's mid) and the floor is the `floor` given, else `noise` at u times
+  the mass of the whole [u, v], or 1e-300 when that mass is NaN, below the
+  smallest normal double or the noise at u is not positive: the mass below
+  which a panel cannot move the whole. A leaf's last element says whether
+  its mass is at or below the floor: such a leaf is kept whatever its
+  halves say, and its value is only as good as one rule on a span that
+  wide. A panel is never kept merely for being small: a rule's value on a
+  steep panel underestimates its mass without bound, so a panel the rule
+  cannot resolve is cut, and a tail is resolved relative to whatever floor
+  it is given. A span is also kept whole once it has been cut 50 times,
+  when its mass is NaN or below the smallest normal double (a panel whose
+  mass has underflowed cannot be measured and is negligible beside any
+  panel that can), when its midpoint coincides with an end (no
+  representable split), or when the leaf budget of 20000 is spent (shared
+  by the whole bisection: a half spends what the other left), which bounds
+  every shape; the budget is never reached by a shape whose leaves are
+  counted in the hundreds. A panel is also kept when it is
+  rounding-limited: its halves' disagreement is no less than half its
+  parent's disagreement relative to the parent's mass, scaled to this
+  panel's own, and no more than 64 times the rounding model's share of
+  this panel, for cutting cannot resolve what is the samples' rounding
+  (measured: the density's own rounding sits at up to 36 times its
+  pointwise estimate, at a few points, Beta(5, 1) at w = -6.9 among them),
+  while a panel the rule cannot resolve improves by a large factor with
+  every cut and is never caught. Smooth integrands converge in a handful
+  of cuts per scale, tails included; u = v gives no leaves."
   ([g u v noise] (adaptive-panels g u v noise nil))
   ([g u v noise floor]
    (let [nz (fn [^double w] (if (ifn? noise) (noise w) noise))
@@ -418,9 +476,12 @@
   constant error in ln B.
 
   Stopping rule: `adaptive-panels`' over the density with `beta-logit-noise`
-  as its relative tolerance, a panel kept once its halves agree with it to
-  within max(floor, that noise of the panel) or when rounding-limited,
-  after 50 cuts, on a sub-normal whole, or at 20000 leaves. Measured
+  as its relative tolerance, each of the two halves ([lo, mode], [mode, hi])
+  with the floor that is that noise times the half's own mass: a panel
+  kept once its halves agree with it to within max(floor, that noise read
+  at the panel's mid times its mass), when rounding-limited, after 50
+  cuts, when its mass is NaN or sub-normal or its midpoint coincides with
+  an end, or at 20000 leaves in its half. Measured
   against closed forms, the table's relative error is a few 1e-14 over
   `beta-logit-central-range` and grows like e^drop beyond it (2e-11 at a
   drop of 15, 8e-5 at 30), since a leaf under the floor is one rule on a

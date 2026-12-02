@@ -134,4 +134,3 @@
       (is (= {:max-keys 1 :keys 2} (:data (thrown-by #(cal/learn full [] (assoc opts :max-keys 1)))))))
     (testing "an empty batch under a cap of 1 is fine"
       (is (= {} (cal/learn nil [] (assoc opts :max-keys 1)))))))
-

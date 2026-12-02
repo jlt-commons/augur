@@ -1289,6 +1289,48 @@
 (is (state-is-edn? lin))
 (is (edn-same? lin))))
 
+(deftest joint-evidence-survives-an-edn-round-trip-by-issue-id
+  ;; a persisted ledger round-trips rows through EDN, so the :issue-state
+  ;; maps of one origin are no longer the same object; grouped by identity
+  ;; they split into one origin per row, and the joint evidence changed
+  ;; (-1.5890... became -1.4013...). Rows carrying :issue-id, a serializable
+  ;; origin identifier, group by it instead: equal evidence and equal
+  ;; post-step weights before and after the round trip. Distinct origins
+  ;; with equal model states must still count as two.
+  (let [g (m/rng 21)
+        avg (d/averaged (two-models) {:forget 1.0 :evidence-at :issue-joint})
+        period (vec (rows g 6 [0.5 1.0 0.0]))
+        issue (fn [id r] (assoc r :issued (d/issued avg (:x r) 0.0) :issue-state (d/issue-state avg) :issue-id id))
+        ;; two origins: the first three rows from one state, the last three from another
+        [h t] (split-at 3 period)
+        rows (vec (concat (map (partial issue :o1) h) (map (partial issue :o2) t)))
+        round-trip (fn [rs] (clojure.edn/read-string (pr-str (vec rs))))
+        ev (d/evidence avg rows) ev' (d/evidence avg (round-trip rows))
+        w (d/weights (d/step avg rows)) w' (d/weights (d/step avg (round-trip rows)))]
+    (is (= (set (keys ev)) #{:base :b}))
+    (doseq [k (keys ev)]
+      (is (< (Math/abs (- (ev k) (ev' k))) 1e-12) [k (ev k) (ev' k)]))
+    (doseq [k (keys w)]
+      (is (< (Math/abs (- (w k) (w' k))) 1e-12) [k (w k) (w' k)]))
+    ;; without :issue-id the identity grouping still applies, so an EDN
+    ;; round trip without it splits the origin (the defect this replaces)
+    (let [bare (mapv #(dissoc % :issue-id) rows)
+          ev-bare (d/evidence avg bare) ev-bare' (d/evidence avg (round-trip bare))]
+      (is (not= ev-bare ev-bare') "without :issue-id the round trip splits an origin by identity"))
+    ;; two origins that issued equal states, under distinct ids, are two
+    ;; origins: the same grouping identity gives two separate state objects
+    ;; (one shared per origin), and not the one-origin value
+    (let [st (d/issue-state avg)
+          st' (clojure.edn/read-string (pr-str st))
+          same (vec (concat (map #(assoc % :issue-state st :issue-id :o1) h)
+                            (map #(assoc % :issue-state st' :issue-id :o2) t)))
+          same (mapv #(assoc % :issued (d/issued avg (:x %) 0.0)) same)
+          by-id (d/evidence avg same)
+          by-identity (d/evidence avg (mapv #(dissoc % :issue-id) same))
+          one-origin (d/evidence avg (mapv #(assoc % :issue-id :o1) same))]
+      (is (= by-identity by-id) "two distinct state objects, two ids: the same two origins")
+      (is (not= one-origin by-id) "distinct origins with equal states do not merge under :issue-id"))))
+
 (deftest coupled-states-are-edn
   (let [a (d/logistic {:mean [0.0 1.0] :var [4.0 1.0] :discount 0.99})
     b (d/poisson {:mean [0.5 -1.0] :var [4.0 1.0] :discount 0.99})

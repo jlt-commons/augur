@@ -235,6 +235,76 @@
     (is (not= st st'))
     (is (close? (beta/mean p) (/ (reduce + draws) (count draws)) 0.01))))
 
+;; --- whole-branch review regressions: small shapes and deep tails ---------------------------------
+
+(deftest small-shape-arms-compare-by-the-closed-form
+  ;; Beta(a, 1) against Beta(c, 1): P(A > B) = ∫ a x^(a-1) x^c dx = a / (a + c)
+  ;; exactly, so Beta(0.01, 1) over Beta(0.02, 1) is 1/3 and its reverse 2/3.
+  ;; Both densities are power laws running down to logit -4000, where the
+  ;; log density's D fell to log 0 and both arms read NaN.
+  (let [a (beta/prior 0.01 1) b (beta/prior 0.02 1)
+        ab (beta/prob-greater a b) ba (beta/prob-greater b a)]
+    (is (and (number? ab) (Double/isFinite (double ab))) [ab "P(A > B) is a finite number"])
+    (is (and (number? ba) (Double/isFinite (double ba))) [ba "P(B > A) is a finite number"])
+    (is (rel-close? 1e-9 (/ 1.0 3.0) ab) [ab "P(A > B) = a / (a + c) = 1/3"])
+    (is (rel-close? 1e-9 (/ 2.0 3.0) ba) [ba "P(B > A) = c / (a + c) = 2/3"])
+    ;; ten times smaller again: more than half of A's mass lies below the
+    ;; w = -745 where expit underflows, so a cdf read through expit would
+    ;; lose most of the integrand, not a tail of it
+    (let [c (beta/prior 0.001 1) d (beta/prior 0.002 1)
+          cd (beta/prob-greater c d) dc (beta/prob-greater d c)]
+      (is (rel-close? 1e-9 (/ 1.0 3.0) cd) [cd "P(C > D) = 1/3"])
+      (is (rel-close? 1e-9 (/ 2.0 3.0) dc) [dc "P(D > C) = 2/3"]))))
+
+(deftest the-deep-tail-cdf-is-read-at-the-logit
+  ;; Beta(0.02, 1)'s cdf is x^0.02: at w = -800 it is e^(-800 . 0.02) =
+  ;; 1.1253517471925912e-7, but x = expit(-800) underflows to 0 and a cdf read
+  ;; through expit returned 0. Its mirror, Beta(1, 0.02) at w = 800, has the
+  ;; same upper-tail mass; both are read at the logit, never through expit.
+  (let [want 1.1253517471925912E-7
+        got #(vector %1 %2)]
+    (is (rel-close? 1e-12 want (sp/beta-inc-at-logit 0.02 1.0 -800.0))
+        (got (sp/beta-inc-at-logit 0.02 1.0 -800.0) "Beta(0.02, 1) cdf at w = -800"))
+    (is (rel-close? 1e-12 want (sp/beta-sf-at-logit 1.0 0.02 800.0))
+        (got (sp/beta-sf-at-logit 1.0 0.02 800.0) "Beta(1, 0.02) upper tail at w = 800"))
+    ;; the cdf and sf near 1 carry the same mass in their last digits: a
+    ;; double 1.1e-7 under 1 resolves it to about 1e-9 relative, no better
+    (is (rel-close? 1e-6 want (- 1.0 (sp/beta-inc-at-logit 1.0 0.02 800.0)))
+        (got (- 1.0 (sp/beta-inc-at-logit 1.0 0.02 800.0)) "Beta(1, 0.02) cdf at w = 800 is 1 less the same mass"))
+    (is (rel-close? 1e-6 want (- 1.0 (sp/beta-sf-at-logit 0.02 1.0 -800.0)))
+        (got (- 1.0 (sp/beta-sf-at-logit 0.02 1.0 -800.0)) "Beta(0.02, 1) sf at w = -800 is 1 less the same mass"))
+    (is (zero? (sp/beta-inc-at-logit 1.0 0.02 -800.0)) "Beta(1, 0.02)'s lower tail there is 0, not NaN")
+    (is (zero? (sp/beta-sf-at-logit 0.02 1.0 800.0)) "Beta(0.02, 1)'s upper tail there is 0, not NaN")
+    (is (= 0.0 (sp/beta-inc-at-logit 0.02 1.0 ##-Inf)))
+    (is (= 1.0 (sp/beta-inc-at-logit 0.02 1.0 ##Inf)))
+    (is (= 1.0 (sp/beta-sf-at-logit 0.02 1.0 ##-Inf)))
+    (is (Double/isNaN (sp/beta-inc-at-logit 0.02 1.0 ##NaN)))
+    (is (Double/isNaN (sp/beta-sf-at-logit 0.02 1.0 ##NaN)))))
+
+(deftest the-logit-cdf-agrees-with-the-incomplete-beta-where-both-are-defined
+  ;; In the body and the lower tail expit(w) is representable and the two
+  ;; routes must agree to the incomplete beta's own accuracy, so switching
+  ;; `prob-greater`'s far tail to the logit route changes nothing there.
+  (doseq [[a b] [[0.02 1.0] [1.0 0.02] [5.0 1.0] [3.0 7.0] [1e6 1.0] [0.5 0.5] [2.0 0.1]]
+          w [-60.0 -30.0 -8.0 -2.0 -0.5 0.0]]
+    (let [via-x (sp/beta-inc a b (m/expit w)) via-w (sp/beta-inc-at-logit a b w)]
+      (is (and (number? via-w) (Double/isFinite (double via-w))) [a b w via-w])
+      (is (<= (Math/abs (- via-w via-x)) (* 1e-12 (Math/max via-x 1e-300)))
+          [a b w via-x via-w "below 0 the two routes agree"])))
+  ;; Above 0 the old route read 1 - expit(w), which rounds away: Beta(1, b)'s
+  ;; cdf is 1 - σ(-w)^b in closed form, and the logit route meets it where
+  ;; expit does not (w = 60: expit is exactly 1, the cdf is 0.6988).
+  (doseq [[a b w] [[1.0 0.02 25.0] [1.0 0.02 60.0] [1.0 2.0 8.0]]
+          :let [tail (Math/pow (m/expit (- w)) b)]]
+    (is (rel-close? 1e-12 (- 1.0 tail) (sp/beta-inc-at-logit a b w))
+        [a b w (sp/beta-inc-at-logit a b w) (- 1.0 tail) "Beta(1, b) cdf = 1 - σ(-w)^b"])
+    (is (rel-close? 1e-12 tail (sp/beta-sf-at-logit a b w))
+        [a b w (sp/beta-sf-at-logit a b w) tail "its upper tail, resolved however small"]))
+  (doseq [[a w] [[5.0 8.0] [0.02 40.0] [1e6 25.0]]
+          :let [want (Math/pow (m/expit w) a)]]
+    (is (rel-close? 1e-9 want (sp/beta-inc-at-logit a 1.0 w))
+        [a w (sp/beta-inc-at-logit a 1.0 w) want "Beta(a, 1) cdf = σ(w)^a"])))
+
 (deftest state-is-edn
   (let [p (beta/observe (post 3 7) true {:forget 0.95})]
     (is (= p (clojure.edn/read-string (pr-str p))))

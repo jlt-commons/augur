@@ -1067,15 +1067,27 @@
   (:models avg))
 
 (defn- by-origin
-  "`rows` grouped by their :issue-state, one group per state (compared by
-  identity), in order of first appearance."
+  "`rows` grouped into their origins, in order of first appearance: by each
+  row's :issue-id (compared with =) when every row carries one, else by
+  their :issue-state (compared by identity). An origin is whatever issued a
+  set of rows: in memory that is one state object, which `issue-state` makes
+  once per origin; persisted, the rows are EDN and the states are equal
+  maps rather than the same object, so the caller tags each row with a
+  serializable :issue-id (a key, a string, a number) to say which origin it
+  came from. Identity never merges two origins that happen to hold equal
+  states, and a :issue-id must not either: it is the caller's statement of
+  origin, so two origins with equal states carry two ids."
   [rows]
-  (reduce (fn [groups r]
-            (let [st (or (:issue-state r)
-                         (throw (ex-info "augur.dynamic: :evidence-at :issue-joint needs each row's :issue-state" {:row (dissoc r :issued)})))
-                  i (first (keep-indexed (fn [i [s _]] (when (identical? s st) i)) groups))]
-              (if i (update-in groups [i 1] conj r) (conj groups [st [r]]))))
-          [] rows))
+  (let [by-id? (every? #(contains? % :issue-id) rows)
+        same? (if by-id? = identical?)
+        kOf (if by-id? :issue-id :issue-state)]
+    (reduce (fn [groups r]
+              (let [st (or (:issue-state r)
+                           (throw (ex-info "augur.dynamic: :evidence-at :issue-joint needs each row's :issue-state" {:row (dissoc r :issued)})))
+                    k (kOf r)
+                    i (first (keep-indexed (fn [i [k' _ _]] (when (same? k' k) i)) groups))]
+                (if i (update-in groups [i 2] conj r) (conj groups [k st [r]]))))
+            [] rows)))
 
 (defn- joint-evidence
   "Each model's evidence under :evidence-at :issue-joint: per origin, the
@@ -1084,7 +1096,7 @@
   [{:keys [models]} rows]
   (let [origins (by-origin rows)]
     (into {} (for [k (keys models)]
-               [k (reduce + 0.0 (for [[st rs] origins]
+               [k (reduce + 0.0 (for [[_ st rs] origins]
                                   (joint-score (or (get st k) (throw (ex-info "augur.dynamic: an :issue-state without the model" {:model k})))
                                                (for [r rs] (let [{:keys [f q]} (issued-of r k)] (assoc r :f f :q q))))))]))))
 
