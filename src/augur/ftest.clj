@@ -172,16 +172,29 @@
 
 (defn christoffersen
   "Christoffersen's test that interval misses (a 0/1 sequence) come
-  independently, not in clusters: {:stat :p}."
+  independently, not in clusters: {:stat :p}. The dependence model's two
+  rates are P(1 | 0) over the n00 + n01 transitions out of state 0 and
+  P(1 | 1) over the n10 + n11 transitions out of state 1; the independence
+  model's single rate is over all the pairs. A denominator of zero (a
+  state never followed by anything: absent, or only last) or no pair at
+  all (fewer than two observations) leaves a rate undefined: it is taken
+  as 0 there, where the counts it would weight are zero anyway (xlogy),
+  so the dependence likelihood collapses onto the independence one and
+  the statistic is 0 with p-value 1 rather than a division by zero. A
+  missing 0 -> 1 or 1 -> 0 pair alone defines every rate: with 0 followed
+  only by 0, P(1 | 0) is 0; with 1 followed only by 1, P(1 | 1) is 1."
   [hits]
   (let [pairs (frequencies (map vector hits (rest hits)))
         c (fn [a b] (double (get pairs [a b] 0)))
+        rate (fn [num den] (if (pos? den) (/ num den) 0.0))
         n00 (c 0 0) n01 (c 0 1) n10 (c 1 0) n11 (c 1 1)
-        p01 (/ n01 (+ n00 n01)) p11 (if (pos? (+ n10 n11)) (/ n11 (+ n10 n11)) 0.0)
-        p (/ (+ n01 n11) (+ n00 n01 n10 n11))
+        p01 (rate n01 (+ n00 n01)) p11 (rate n11 (+ n10 n11))
+        p (rate (+ n01 n11) (+ n00 n01 n10 n11))
         l0 (+ (xlogy (+ n00 n10) (- 1.0 p)) (xlogy (+ n01 n11) p))
         l1 (+ (xlogy n00 (- 1.0 p01)) (xlogy n01 p01) (xlogy n10 (- 1.0 p11)) (xlogy n11 p11))
-        lr (* -2.0 (- l0 l1))]
+        ;; 2 (l1 - l0), not -2 (l0 - l1): the same bits for every value, and
+        ;; +0.0 rather than -0.0 where the two likelihoods coincide
+        lr (* 2.0 (- l1 l0))]
     {:stat lr :p (chi2-sf lr 1)}))
 
 (defn berkowitz

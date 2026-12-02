@@ -55,6 +55,20 @@
       (throw (ex-info "augur.dynamic: :by needs groups > 0, slopes among the model's coefficients and a positive tau each" by)))
     {:index (long index) :groups (long groups) :slopes slopes :tau taus :base k}))
 
+(defn- flat-covariance
+  "The covariance as a flat row-major vector of k*k: the variances on the
+  diagonal, 0 elsewhere."
+  [k var]
+  (vec (for [i (range k) j (range k)] (if (= i j) (double (nth var i)) 0.0))))
+
+(defn- discount-scales
+  "Per coefficient, the scale its variance is multiplied by each period:
+  1 for a held or pooled coefficient, 1/sqrt(delta) otherwise (the
+  variance then grows by 1/delta)."
+  [k k0 hold discount]
+  (let [held (set (map long hold))]
+    (vec (for [i (range k)] (if (or (>= i k0) (held i)) 1.0 (/ 1.0 (Math/sqrt (double discount))))))))
+
 (defn- model [kind {:keys [mean var discount inputs by hold group-shrink] :as opts}]
   (need kind {:mean mean :var var :discount discount})
   (when group-shrink
@@ -73,10 +87,11 @@
         devs (when by (for [_ (range (:groups by)) t (:tau by)] t))
         mean (concat (map double mean) (map (constantly 0.0) devs))
         var (concat (map double var) (map #(* % %) devs))
-        k (count mean)
-        c (double-array (* k k))]
-    (dotimes [i k] (aset c (+ (* i k) i) (double (nth var i))))
-    (cond-> {:type kind :k k :m (double-array mean) :c c
+        k (count mean)]
+    ;; the state is EDN: :m a vector of k numbers, :c a flat row-major
+    ;; vector of k*k (the variances on its diagonal), :sv a vector of k;
+    ;; arrays are made from them inside the numerics and never kept
+    (cond-> {:type kind :k k :m (vec mean) :c (flat-covariance k var)
              :discount (double discount) :inputs (some-> inputs vec)}
       by (assoc :by by)
       group-shrink (assoc :gshrink {:groups (mapv #(mapv long %) (:groups group-shrink))
@@ -86,9 +101,7 @@
       ;; slopes are held (a discount on them would dissolve the pooling),
       ;; as is every coefficient in :hold
       (or by (seq hold))
-      (assoc :sv (let [held (set (map long hold))]
-                   (double-array (for [i (range k)]
-                                   (if (or (>= i k0) (held i)) 1.0 (/ 1.0 (Math/sqrt (double discount)))))))))))
+      (assoc :sv (discount-scales k k0 hold discount)))))
 
 (defn logistic
   "A dynamic logistic regression for binary outcomes. Options above, and
@@ -158,15 +171,23 @@
   [^doubles mm ^doubles c ^long k ^doubles x ^double offset ^double scale]
   (moments* mm c k x offset scale nil))
 
+(defn- ahead*
+  "[f q]: the linear predictor's moments for the picked inputs x under the
+  state's mean and covariance as arrays, the covariance discounted as
+  `step` will (through sv, when the state has one)."
+  [^doubles mm ^doubles c ^long k ^double discount sv ^doubles x ^double offset]
+  (if sv
+    (moments* mm c k x offset 1.0 sv)
+    (moments mm c k x offset (/ 1.0 discount))))
+
 (defn- ahead
   "[f q]: the linear predictor's moments for the picked inputs x in the
   coming period, the state's covariance discounted as `step` will."
   [{:keys [m c k discount sv]} x offset]
-  (if sv
-    (moments* m c k x (double offset) 1.0 sv)
-    (moments m c k x (double offset) (/ 1.0 (double discount)))))
+  (ahead* (double-array m) (double-array c) (long k) (double discount)
+          (when sv (double-array sv)) x (double offset)))
 
-(defn means "The coefficients' posterior means." [state] (vec (:m state)))
+(defn means "The coefficients' posterior means." [state] (:m state))
 
 (defn slopes
   "A model with pooled slopes (:by): each group's slopes, the common part
@@ -176,7 +197,7 @@
         mm (:m state)]
     (vec (for [g (range groups)]
            (vec (for [[i j] (map-indexed vector ss)]
-                  (+ (aget ^doubles mm (long j)) (aget ^doubles mm (+ base (* g (count ss)) i)))))))))
+                  (+ (mm (long j)) (mm (+ base (* g (count ss)) i)))))))))
 
 (defn- predict-one ^double [{:keys [type] :as state} x offset]
   (let [[f q] (ahead state x (double (or offset 0.0)))]
@@ -230,7 +251,7 @@
             (dotimes [j k]
               (aset c (+ (* i k) j) (- (aget c (+ (* i k) j)) (* (aget cx i) (aget cx j) shrink))))))))))
 
-(declare step-averaged step-averaged* predict-averaged step-posterior pooled-moments shared-score)
+(declare step-averaged step-averaged* predict-averaged step-posterior pooled-moments pooled? shared-score log-score from-moments)
 
 (defn predict
   "The probability of the outcome (logistic), the expected count
@@ -299,40 +320,80 @@
         (+ (m/log-gamma (+ y r)) (- (m/log-gamma r)) (- (m/log-gamma (+ 1.0 y)))
            (* r (- log-r log-sum)) (* y (- log-mu log-sum)))))))
 
+(defn- mixture-log-score
+  "An average's log predictive probability of one row, as the mixture it
+  forecasts: the weighted log-sum-exp of the members' log probabilities
+  under their own predictives, each member's uncertainty included (not a
+  density at the mixture's mean, which is overconfident when the members
+  disagree)."
+  ^double [{:keys [models] ws :w} x y o]
+  (let [ls (for [[k mdl] models]
+             (+ (Math/log (Math/max 1e-300 (double (ws k))))
+                (log-score mdl [{:x x :y y :o o}])))
+        top (apply max ls)]
+    (+ top (Math/log (reduce + (map #(Math/exp (- % top)) ls))))))
+
+(defn- averaged-log-score
+  "The log predictive of `rows` under an average, each row as its kind
+  scores it: a linear average's the mixture's density; a logistic one's
+  its probability; a Poisson one's the mixture of the members' predictive
+  probabilities, each member's uncertainty included, whatever the
+  weighting rule (a pooled average, :evidence or :synth, pools the
+  members' linear predictors for its forecast, but is still scored as the
+  members with their weights)."
+  [state rows]
+  (reduce + (for [{:keys [x y w o]} rows
+                  :let [w (double (or w 1.0))
+                        o (double (or o 0.0))]]
+              (case (:kind state)
+                :linear (* w (mixture-log-score state x y o))
+                :logistic (let [p (predict state x o)]
+                            (* w (Math/log (Math/max 1e-300 (if (event? y) p (- 1.0 p))))))
+                :poisson (* w (mixture-log-score state x y o))))))
+
+(defn- model-log-score
+  "The log predictive of `rows` under one model as it stands, each row
+  against the same state: the state's vectors become arrays once, for all
+  the rows."
+  [state rows]
+  (let [{:keys [type k discount sv s n]} state
+        mm (double-array (:m state))
+        c (double-array (:c state))
+        sv (when sv (double-array sv))]
+    (reduce + (for [{:keys [x y w o]} rows
+                    :let [w (double (or w 1.0))
+                          o (double (or o 0.0))
+                          [f q] (ahead* mm c (long k) (double discount) sv (pick state x) o)]]
+                (case type
+                  :logistic (let [p (from-moments :logistic f q)]
+                              (* w (Math/log (Math/max 1e-300 (if (event? y) p (- 1.0 p))))))
+                  :poisson (* w (poisson-log-predictive f q (double y)))
+                  :linear (* w (linear-log-density (double y) f (+ (double q) s) n)))))))
+
 (defn log-score
   "The log predictive probability of `rows` under the state before it
   learns from them (a period's evidence for the state), the coefficients'
   uncertainty integrated over; the rows scored independently against that
   state. (An average weighs its linear models on their sequential
-  evidence, each row given the ones before it.)"
+  evidence, each row given the ones before it.) An average of linear or
+  Poisson models is scored as the mixture of its members, the weighted
+  log-sum-exp of the members' predictive probabilities, whatever the
+  weighting rule: a pooled average (:evidence or :synth) forecasts one
+  predictive, but is still scored as its members with their weights."
   [state rows]
-  (if (and (not= :averaged (:type state)) (some :shared rows))
+  (cond
+    (and (not= :averaged (:type state)) (some :shared rows))
     (shared-score (:type state) rows
                   #(log-score state [(dissoc % :shared)])
                   (fn [{:keys [x o]}] (let [[f q] (ahead state (pick state x) (double (or o 0.0)))] {:f f :q q})))
-  (reduce + (for [{:keys [x y w o]} rows
-                  :let [w (double (or w 1.0))
-                        o (double (or o 0.0))]]
-              (if (= :averaged (:type state))
-                (let [p (when-not (= :linear (:kind state)) (predict state x o))]
-                  (case (:kind state)
-                    ;; the mixture's density
-                    :linear (let [{:keys [models] ws :w} state
-                                  ls (for [[k mdl] models]
-                                       (+ (Math/log (Math/max 1e-300 (double (ws k))))
-                                          (log-score mdl [{:x x :y y :o o}])))
-                                  top (apply max ls)]
-                              (* w (+ top (Math/log (reduce + (map #(Math/exp (- % top)) ls))))))
-                    :logistic (* w (Math/log (Math/max 1e-300 (if (event? y) p (- 1.0 p)))))
-                    ;; the mixture's mean only: a period's evidence is scored per model
-                    :poisson (* w (- (* (double y) (Math/log (Math/max 1e-300 p))) p (m/log-gamma (+ 1.0 (double y)))))))
-                (case (:type state)
-                  :logistic (let [p (predict state x o)]
-                              (* w (Math/log (Math/max 1e-300 (if (event? y) p (- 1.0 p))))))
-                  :poisson (let [[f q] (ahead state (pick state x) o)]
-                             (* w (poisson-log-predictive f q (double y))))
-                  :linear (let [[f q] (ahead state (pick state x) o)]
-                            (* w (linear-log-density (double y) f (+ q (:s state)) (:n state))))))))))
+    (= :averaged (:type state)) (averaged-log-score state rows)
+    :else (model-log-score state rows)))
+
+(defn- from-arrays
+  "The state carrying the arrays' values: :m and :c back as vectors, the
+  arrays being the numerics' working copies."
+  [state ^doubles mm ^doubles c]
+  (assoc state :m (vec mm) :c (vec c)))
 
 (defn- linear-step
   "[state log-evidence] of a linear model after `rows`, its mean `mm` and
@@ -343,7 +404,7 @@
   (let [k (long (:k state))]
     (loop [rows (seq rows) s (double (:s state)) n (double (:n state)) ll 0.0]
       (if-not rows
-        [(assoc state :m mm :c c :s s :n n) ll]
+        [(assoc (from-arrays state mm c) :s s :n n) ll]
         (let [{:keys [x y w o]} (first rows)
               x (pick state x) w (double (or w 1.0))
               [f q] (moments mm c k x (double (or o 0.0)) 1.0)
@@ -363,13 +424,17 @@
                 (aset c (+ (* i k) j) (* r (- (aget c (+ (* i k) j)) (/ (* (aget cx i) (aget cx j)) big-q))))))
             (recur (next rows) s' n' ll)))))))
 
-(defn- discounted [state]
+(defn- discounted
+  "The state's mean and covariance as fresh arrays, the covariance
+  discounted for the coming period (by each coefficient's :sv scale when
+  the state has one, by 1/delta otherwise): what the updates mutate."
+  [state]
   (let [{:keys [k discount sv]} state
         k (long k)
-        mm (aclone ^doubles (:m state))
-        ^doubles c (aclone ^doubles (:c state))]
+        mm (double-array (:m state))
+        ^doubles c (double-array (:c state))]
     (if sv
-      (let [^doubles sv sv]
+      (let [^doubles sv (double-array sv)]
         (dotimes [i k] (dotimes [j k] (aset c (+ (* i k) j) (* (aget c (+ (* i k) j)) (aget sv i) (aget sv j))))))
       (dotimes [i (* k k)] (aset c i (/ (aget c i) discount))))
     [mm c]))
@@ -528,7 +593,9 @@
   :load (d numbers) times it: a common shock and a slope on each row's
   exposure, with loads [1 e], so an exposure-weighted input is taught
   about one observation a period too. A row with :learn false is not
-  learned (an averaging still scores it for the weights)."
+  learned (an averaging still scores it for the weights, and calibrates
+  its synthesis by it); one with :evidence false is learned but not scored
+  (it moves no averaging weight, whatever the rule)."
   [state rows]
   (if (= :averaged (:type state))
     (step-averaged state rows)
@@ -544,11 +611,46 @@
         (first (linear-step state mm c rows))
         (some :shared rows)
         (do (step-shared! state mm c rows)
-            (assoc state :m mm :c c))
+            (from-arrays state mm c))
         :else
         (do (doseq [{:keys [x y w o]} rows]
               (update-row! type mm c k (pick state x) y (double (or w 1.0)) (double (or o 0.0))))
-            (assoc state :m mm :c c))))))
+            (from-arrays state mm c))))))
+
+(defn- check-weighting
+  "The :weighting names a rule with what it needs: :evidence a :base among
+  the models, a positive :scale and :parents among them; :synth a :discount
+  and :var, over logistic or Poisson models; :stack a :rate and :floor;
+  :temper a :power in (0, 1]."
+  [models weighting]
+  (case (:rule weighting)
+    :evidence (do (need :averaged {:base (:base weighting) :scale (:scale weighting)})
+                  (when-not (and (contains? models (:base weighting)) (pos? (double (:scale weighting)))
+                                 (every? #(and (contains? models (key %)) (contains? models (val %))) (:parents weighting)))
+                    (throw (ex-info "augur.dynamic/averaged: :evidence needs a :base and :parents among the models and a positive :scale" weighting))))
+    :synth (do (need :averaged {:discount (:discount weighting) :var (:var weighting)})
+               (when (some #(= :linear (:type %)) (vals models))
+                 (throw (ex-info "augur.dynamic/averaged: :synth needs logistic or Poisson models" weighting))))
+    :stack (need :averaged {:rate (:rate weighting) :floor (:floor weighting)})
+    :temper (do (need :averaged {:power (:power weighting)})
+                (when-not (< 0.0 (double (:power weighting)) 1.000001)
+                  (throw (ex-info "augur.dynamic/averaged: :temper's :power must be in (0, 1]" weighting))))
+    (throw (ex-info "augur.dynamic/averaged: :weighting's :rule must be :stack, :temper, :evidence or :synth" weighting))))
+
+(defn- check-prior
+  "A :prior names only averaged models, its shares at least 0 and summing
+  to at most 1. One naming every model sums to one: it has nobody to give
+  the rest to, so its shares are the weights as they stand."
+  [models prior]
+  (when-let [bad (seq (remove (set (keys models)) (keys prior)))]
+    (throw (ex-info "augur.dynamic/averaged: :prior names a model that is not averaged" {:models (vec bad)})))
+  (let [named (reduce + 0.0 (map double (vals prior)))]
+    (when (some #(neg? (double %)) (vals prior))
+      (throw (ex-info "augur.dynamic/averaged: :prior's shares must be at least 0" prior)))
+    (when (> named 1.000001)
+      (throw (ex-info "augur.dynamic/averaged: :prior's shares must sum to at most 1" prior)))
+    (when (and (seq prior) (= (count prior) (count models)) (< named 0.999999))
+      (throw (ex-info "augur.dynamic/averaged: a :prior naming every model must sum to 1" prior)))))
 
 (defn averaged
   "Dynamic model averaging over `models` ({name state}, all logistic,
@@ -621,12 +723,15 @@
   rows share as issued, integrated over all the rows together
   (`joint-score`). So the evidence is the issued forecast's prequential
   score, with no hindsight (:issue) and no uncertainty paid once per row
-  (:sequential, but at issue). Rows need :issued and :issue-state. The
+  (:sequential, but at issue). Rows need :issued and :issue-state, and
+  may carry a serializable :issue-id naming their origin (on every row of
+  the period or on none; rows sharing one must carry equal states). The
   :stack and :synth rules, which read each row on its own, read :issued
   as under :issue.
 
   :prior {name share} starts the weights from those shares instead of
-  equal ones, the models not named sharing the rest evenly, and the
+  equal ones, the models not named sharing the rest evenly (one naming
+  every model must sum to one: its shares are the weights), and the
   forgetting flattens the weights toward them (w^forget prior^(1 -
   forget)) rather than toward equal weights: where the models fit alike
   the weights stay at the prior, and evidence moves them off it as
@@ -635,24 +740,8 @@
   (need :averaged {:forget forget})
   (when-not (contains? #{nil :learn :issue :sequential :issue-joint} evidence-at)
     (throw (ex-info "augur.dynamic/averaged: :evidence-at must be :learn, :issue, :sequential or :issue-joint" {:evidence-at evidence-at})))
-  (when-let [bad (seq (remove (set (keys models)) (keys prior)))]
-    (throw (ex-info "augur.dynamic/averaged: :prior names a model that is not averaged" {:models (vec bad)})))
-  (when (or (some #(neg? (double %)) (vals prior)) (> (reduce + 0.0 (vals prior)) 1.000001))
-    (throw (ex-info "augur.dynamic/averaged: :prior's shares must be at least 0 and sum to at most 1" prior)))
-  (when weighting
-    (case (:rule weighting)
-      :evidence (do (need :averaged {:base (:base weighting) :scale (:scale weighting)})
-                    (when-not (and (contains? models (:base weighting)) (pos? (double (:scale weighting)))
-                                   (every? #(and (contains? models (key %)) (contains? models (val %))) (:parents weighting)))
-                      (throw (ex-info "augur.dynamic/averaged: :evidence needs a :base and :parents among the models and a positive :scale" weighting))))
-      :synth (do (need :averaged {:discount (:discount weighting) :var (:var weighting)})
-                 (when (some #(= :linear (:type %)) (vals models))
-                   (throw (ex-info "augur.dynamic/averaged: :synth needs logistic or Poisson models" weighting))))
-      :stack (need :averaged {:rate (:rate weighting) :floor (:floor weighting)})
-      :temper (do (need :averaged {:power (:power weighting)})
-                  (when-not (< 0.0 (double (:power weighting)) 1.000001)
-                    (throw (ex-info "augur.dynamic/averaged: :temper's :power must be in (0, 1]" weighting))))
-      (throw (ex-info "augur.dynamic/averaged: :weighting's :rule must be :stack, :temper, :evidence or :synth" weighting))))
+  (check-prior models prior)
+  (when weighting (check-weighting models weighting))
   (let [kinds (set (map :type (vals models)))]
     (when (not= 1 (count kinds))
       (throw (ex-info "augur.dynamic/averaged needs models of one kind" {:kinds kinds})))
@@ -663,10 +752,15 @@
       (= :issue-joint evidence-at) (assoc :evidence-at :issue-joint)
       (seq prior) (as-> avg (let [named (reduce + 0.0 (map double (vals prior)))
                                   others (- (count models) (count prior))
-                                  pi (into {} (for [k (keys models)]
-                                                [k (if (contains? prior k)
-                                                     (double (prior k))
-                                                     (/ (- 1.0 named) (double others)))]))]
+                                  ;; the models not named share the rest; a prior naming
+                                  ;; every model is normalized (it sums to one, to
+                                  ;; within the tolerance `check-prior` allows)
+                                  pi (if (pos? others)
+                                       (into {} (for [k (keys models)]
+                                                  [k (if (contains? prior k)
+                                                       (double (prior k))
+                                                       (/ (- 1.0 named) (double others)))]))
+                                       (into {} (for [k (keys models)] [k (/ (double (prior k)) named)])))]
                               (assoc avg :prior pi :w pi)))
       weighting (assoc :weighting (case (:rule weighting)
                                     :stack {:rule :stack :rate (double (:rate weighting)) :floor (double (:floor weighting))}
@@ -975,15 +1069,39 @@
   (:models avg))
 
 (defn- by-origin
-  "`rows` grouped by their :issue-state, one group per state (compared by
-  identity), in order of first appearance."
+  "`rows` grouped into their origins, in order of first appearance: by each
+  row's :issue-id (compared with =) when every row carries one, else by
+  their :issue-state (compared by identity). An origin is whatever issued a
+  set of rows: in memory that is one state object, which `issue-state` makes
+  once per origin; persisted, the rows are EDN and the states are equal
+  maps rather than the same object, so the caller tags each row with a
+  serializable :issue-id (a key, a string, a number) to say which origin it
+  came from. Identity never merges two origins that happen to hold equal
+  states, and a :issue-id must not either: it is the caller's statement of
+  origin, so two origins with equal states carry two ids.
+
+  Ids are all or nothing: a period in which some rows carry a :issue-id and
+  others do not is refused (ex-info), as is a :issue-id whose rows carry
+  :issue-states that are not equal (=): one origin issued one state, and
+  scoring the group under its first row's state would hide the mistake."
   [rows]
-  (reduce (fn [groups r]
-            (let [st (or (:issue-state r)
-                         (throw (ex-info "augur.dynamic: :evidence-at :issue-joint needs each row's :issue-state" {:row (dissoc r :issued)})))
-                  i (first (keep-indexed (fn [i [s _]] (when (identical? s st) i)) groups))]
-              (if i (update-in groups [i 1] conj r) (conj groups [st [r]]))))
-          [] rows))
+  (let [tagged (count (filter #(contains? % :issue-id) rows))
+        by-id? (and (pos? tagged) (= tagged (count rows)))
+        same? (if by-id? = identical?)
+        kOf (if by-id? :issue-id :issue-state)]
+    (when (and (pos? tagged) (not by-id?))
+      (throw (ex-info "augur.dynamic: :evidence-at :issue-joint needs a :issue-id on every row of a period or on none"
+                      {:with-id tagged :rows (count rows)})))
+    (reduce (fn [groups r]
+              (let [st (or (:issue-state r)
+                           (throw (ex-info "augur.dynamic: :evidence-at :issue-joint needs each row's :issue-state" {:row (dissoc r :issued)})))
+                    k (kOf r)
+                    i (first (keep-indexed (fn [i [k' _ _]] (when (same? k' k) i)) groups))]
+                (when (and i by-id? (not= st ((groups i) 1)))
+                  (throw (ex-info "augur.dynamic: rows sharing a :issue-id carry different :issue-states"
+                                  {:issue-id k})))
+                (if i (update-in groups [i 2] conj r) (conj groups [k st [r]]))))
+            [] rows)))
 
 (defn- joint-evidence
   "Each model's evidence under :evidence-at :issue-joint: per origin, the
@@ -992,7 +1110,7 @@
   [{:keys [models]} rows]
   (let [origins (by-origin rows)]
     (into {} (for [k (keys models)]
-               [k (reduce + 0.0 (for [[st rs] origins]
+               [k (reduce + 0.0 (for [[_ st rs] origins]
                                   (joint-score (or (get st k) (throw (ex-info "augur.dynamic: an :issue-state without the model" {:model k})))
                                                (for [r rs] (let [{:keys [f q]} (issued-of r k)] (assoc r :f f :q q))))))]))))
 
@@ -1083,7 +1201,7 @@
     (let [[xs qs] (synth-inputs avg x offset)
           theta (:m synth)
           {:keys [f q]} (predictive synth xs 0.0)]
-      {:f f :q (+ (double q) (reduce + 0.0 (map-indexed (fn [i qk] (let [t (aget ^doubles theta (inc i))] (* t t (double qk)))) qs)))})))
+      {:f f :q (+ (double q) (reduce + 0.0 (map-indexed (fn [i qk] (let [t (theta (inc i))] (* t t (double qk)))) qs)))})))
 
 (defn- flattened
   "The weights `w` flattened by `forget`, toward the prior's shares when
@@ -1129,19 +1247,36 @@
         z (+ (double scale) (reduce + 0.0 (vals pos)))]
     [gains (assoc (update-vals pos #(/ % z)) base (/ (double scale) z))]))
 
-(defn- step-evidence [{:keys [models forget weighting ev n] :as avg} rows]
-  (let [sr (scored rows)
-        ll (if (or (issue? avg) (empty? sr)) (evidence avg sr) (into {} (for [[k mdl] models] [k (learn-score avg mdl sr)])))
-        ev (into {} (for [[k e] ev] [k (+ (* forget (double e)) (double (ll k)))]))
-        n (+ (* forget (double n)) (reduce + 0.0 (map #(double (or (:w %) 1.0)) sr)))
-        [gains w] (evidence-weights ev n weighting)]
-    (assoc avg :ev ev :n n :gains gains :w w
-           :models (into {} (for [[k mdl] models] [k (step mdl rows)])))))
+(defn- period
+  "A period's rows, classified once for every averaging rule: :all (the
+  member models learn them, each applying :learn itself), :scored (those
+  with :evidence not false: alone they move the weights and calibrate the
+  synthesis, :learn notwithstanding, as an empty period otherwise), and
+  :learned (those with :learn not false)."
+  [rows]
+  {:all rows :scored (scored rows) :learned (learned rows)})
 
-(defn- step-synth [{:keys [models order synth] :as avg} rows]
-  (let [srows (vec (for [{:keys [x y w o] :as r} rows]
+(defn- step-members
+  "The member models after the period: each learns all the rows, applying
+  :learn itself."
+  [models rows]
+  (into {} (for [[k mdl] models] [k (step mdl rows)])))
+
+(defn- step-evidence [{:keys [models forget weighting ev n] :as avg} {:keys [all scored]}]
+  (let [;; the scored rows' evidence, as `evidence` reports it: a linear model's
+        ;; sequential, each row given the ones before it
+        ll (evidence avg scored)
+        ev (into {} (for [[k e] ev] [k (+ (* forget (double e)) (double (ll k)))]))
+        n (+ (* forget (double n)) (reduce + 0.0 (map #(double (or (:w %) 1.0)) scored)))
+        [gains w] (evidence-weights ev n weighting)]
+    (assoc avg :ev ev :n n :gains gains :w w :models (step-members models all))))
+
+(defn- step-synth [{:keys [models order synth] :as avg} {:keys [all scored]}]
+  (let [;; the synthesis is the averaging's weighting state, not a member model:
+        ;; the scored rows calibrate it whatever their :learn, its inputs the
+        ;; models' linear predictors as issued or as they stand now
+        srows (vec (for [{:keys [x y w o] :as r} scored]
                      (cond-> {:x (if (issue? avg)
-                                   ;; the models' linear predictors as issued
                                    (into [1.0] (map #(:f (issued-of r %)) order))
                                    (first (synth-inputs avg x (double (or o 0.0)))))
                               :y y}
@@ -1151,34 +1286,36 @@
         z (reduce + 0.0 theta)]
     (assoc avg :synth synth
            :w (zipmap order (if (pos? z) (map #(/ % z) theta) (repeat (/ 1.0 (count order)))))
-           :models (into {} (for [[k mdl] models] [k (step mdl rows)])))))
+           :models (step-members models all))))
 
-(defn- step-averaged [{:keys [models w forget weighting] :as avg} rows]
-  (case (:rule weighting)
-    :evidence (step-evidence avg rows)
-    :synth (step-synth avg rows)
-    (step-averaged* avg rows)))
+(defn- step-averaged [avg rows]
+  (let [p (period rows)]
+    (case (:rule (:weighting avg))
+      :evidence (step-evidence avg p)
+      :synth (step-synth avg p)
+      (step-averaged* avg p))))
 
-(defn- step-averaged* [{:keys [models w forget weighting] :as avg} rows]
+(defn- step-averaged* [{:keys [models w forget weighting] :as avg} {:keys [all scored] :as p}]
   (if (= :stack (:rule weighting))
     (let [flat (flattened w forget (:prior avg))]
       (assoc avg
-             :w (stacked-weights avg flat weighting rows)
-             :models (into {} (for [[k mdl] models] [k (step mdl rows)]))))
-    (step-posterior avg rows)))
+             ;; the stacked weights learn from the scored rows only
+             :w (stacked-weights avg flat weighting scored)
+             :models (step-members models all)))
+    (step-posterior avg p)))
 
-(defn- step-posterior [{:keys [models w forget] :as avg} rows]
+(defn- step-posterior [{:keys [models w forget] :as avg} {:keys [all scored learned]}]
   (let [prior (flattened w forget (:prior avg))
-        ;; each model's evidence: how likely it made the period's outcomes
-        ;; a linear model's is exact and sequential: each row given the
-        ;; ones before it (its step computes it)
-        sr (scored rows)
-        stepped (if (or (issue? avg) (empty? sr))
-                  (into {} (for [[k e] (evidence avg sr)] [k [nil e]]))
+        ;; each model's evidence from the scored rows: how likely it made the
+        ;; period's outcomes; a linear model's is exact and sequential, each
+        ;; row given the ones before it (its step computes it), as `evidence`
+        ;; reports it
+        stepped (if (or (issue? avg) (empty? scored))
+                  (into {} (for [[k e] (evidence avg scored)] [k [nil e]]))
                   (into {} (for [[k mdl] models]
                              [k (if (= :linear (:type mdl))
-                                  (let [[mm c] (discounted mdl)] (linear-step mdl mm c sr))
-                                  [nil (learn-score avg mdl sr)])])))
+                                  (let [[mm c] (discounted mdl)] (linear-step mdl mm c scored))
+                                  [nil (learn-score avg mdl scored)])])))
         power (if (= :temper (:rule (:weighting avg))) (:power (:weighting avg)) 1.0)
         ll (update-vals stepped #(* power (second %)))
         top (apply max (vals ll))
@@ -1193,7 +1330,10 @@
     (assoc avg
            :w (update-vals post #(/ % z))
            ;; a linear model's state from its scoring, when every row was scored and learned
-           :models (into {} (for [[k mdl] models] [k (or (when (and (= (count sr) (count rows)) (= (count (learned rows)) (count rows))) (first (stepped k))) (step mdl rows))])))))
+           :models (into {} (for [[k mdl] models]
+                              [k (or (when (and (= (count scored) (count all)) (= (count learned) (count all)))
+                                       (first (stepped k)))
+                                    (step mdl all))])))))
 
 (defn couple
   "Two models of one layout learning from each other's experience: each
@@ -1205,15 +1345,15 @@
   coupling."
   [a b {:keys [indices strength]}]
   (need :couple {:indices indices :strength strength})
-  (let [k (:k a)
-        ma (aclone ^doubles (:m a)) mb (aclone ^doubles (:m b))
-        ^doubles ca (:c a) ^doubles cb (:c b)
+  (let [k (long (:k a))
+        ma (double-array (:m a)) mb (double-array (:m b))
+        ^doubles ca (double-array (:c a)) ^doubles cb (double-array (:c b))
         s (double strength)]
     (doseq [i indices]
       (let [i (long i)
             pa (/ 1.0 (Math/max 1e-12 (aget ca (+ (* i k) i))))
             pb (/ 1.0 (Math/max 1e-12 (aget cb (+ (* i k) i))))
-            a0 (aget ^doubles (:m a) i) b0 (aget ^doubles (:m b) i)]
+            a0 (aget ^doubles ma i) b0 (aget ^doubles mb i)]
         (aset ma i (+ a0 (* (/ (* s pb) (+ pa (* s pb))) (- b0 a0))))
         (aset mb i (+ b0 (* (/ (* s pa) (+ pb (* s pa))) (- a0 b0))))))
-    [(assoc a :m ma) (assoc b :m mb)]))
+    [(assoc a :m (vec ma)) (assoc b :m (vec mb))]))

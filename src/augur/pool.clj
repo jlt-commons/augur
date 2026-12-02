@@ -10,6 +10,9 @@
 
 (set! *unchecked-math* true)
 
+(defn- finite? [x]
+  (not (or (Double/isNaN (double x)) (Double/isInfinite (double x)))))
+
 (defn- likelihoods
   "Each forecaster's likelihood of each row's outcome, row-major."
   ^doubles [ps ys]
@@ -23,17 +26,27 @@
     lik))
 
 (defn- em-step
-  "One EM update of mixture weights `w` (m of them) over n rows."
-  ^doubles [^doubles lik ^doubles wr tot n m ^doubles w]
-  (let [n (long n) m (long m) tot (double tot)
-        acc (double-array m)]
-    (dotimes [r n]
-      (let [o (* r m)
-            mix (loop [j 0 s 0.0] (if (< j m) (recur (inc j) (+ s (* (aget w j) (aget lik (+ o j))))) s))]
-        (when (> mix 0.0)
-          (let [x (aget wr r)]
-            (dotimes [j m] (aset acc j (+ (aget acc j) (/ (* x (aget w j) (aget lik (+ o j))) mix))))))))
-    (dotimes [j m] (aset acc j (/ (aget acc j) tot)))
+  "One EM update of mixture weights `w` (m of them) over n rows: each
+  member's responsibility for the rows, normalized over the rows that
+  contribute. A row whose outcome no member with weight allows (its mixture
+  likelihood is zero) contributes nothing; with no contributing row the
+  current weights stand."
+  ^doubles [^doubles lik ^doubles wr n m ^doubles w]
+  (let [n (long n) m (long m)
+        acc (double-array m)
+        used (loop [r 0 s 0.0]
+               (if (< r n)
+                 (let [o (* r m)
+                       mix (loop [j 0 t 0.0] (if (< j m) (recur (inc j) (+ t (* (aget w j) (aget lik (+ o j))))) t))]
+                   (if (> mix 0.0)
+                     (let [x (aget wr r)]
+                       (dotimes [j m] (aset acc j (+ (aget acc j) (/ (* x (aget w j) (aget lik (+ o j))) mix))))
+                       (recur (inc r) (+ s x)))
+                     (recur (inc r) s)))
+                 s))]
+    (if (pos? used)
+      (dotimes [j m] (aset acc j (/ (aget acc j) used)))
+      (dotimes [j m] (aset acc j (aget w j))))
     acc))
 
 (defn- mix-loglik ^double [^doubles lik ^doubles wr n m ^doubles w]
@@ -45,19 +58,36 @@
           (recur (inc r) (+ s (* (aget wr r) (Math/log (max mix 1e-300))))))
         s))))
 
+(defn- row-weights
+  "The rows' weights as doubles for a pool of m forecasters over n rows. A
+  pool with no rows (whose forecaster count, read from the first row, is
+  then 0 too), no forecaster, or rows of no total weight has no likelihood
+  to maximize, and is refused rather than given weights that mean nothing."
+  ^doubles [ws m n]
+  (when (zero? n)
+    (throw (ex-info "A pool needs at least one row" {:rows n})))
+  (when (zero? m)
+    (throw (ex-info "A pool needs at least one forecaster" {:forecasters m})))
+  (let [^doubles wr (double-array (map double ws))
+        tot (areduce wr i s 0.0 (+ s (aget wr i)))]
+    (when-not (pos? tot)
+      (throw (ex-info "The rows' total weight is not positive: nothing to fit the pool to"
+                      {:total-weight tot})))
+    wr))
+
 (defn pool-weights
   "Weights of a linear pool of forecasters by EM on the weighted log score:
   `ps` gives each row's probabilities, one per forecaster. A fixed number of
   steps from equal weights, which with many similar members stops well
   short of the maximum and so shrinks toward equal weights
-  (`pool-weights-ml` goes to the maximum)."
+  (`pool-weights-ml` goes to the maximum). Throws when the rows have no
+  total weight."
   ^doubles [ps ys ws & {:keys [iterations] :or {iterations 200}}]
   (let [n (count ps) m (count (first ps))
         lik (likelihoods ps ys)
-        ^doubles wr (double-array (map double ws))
-        tot (areduce wr i s 0.0 (+ s (aget wr i)))]
+        ^doubles wr (row-weights ws m n)]
     (loop [k 0 w (double-array m (/ 1.0 m))]
-      (if (< k iterations) (recur (inc k) (em-step lik wr tot n m w)) w))))
+      (if (< k iterations) (recur (inc k) (em-step lik wr n m w)) w))))
 
 (defn pool-weights-ml
   "The weights of a linear pool that maximize the weighted log score, by EM
@@ -65,13 +95,12 @@
   direction, an extrapolated step along it is kept when it raises the
   likelihood. Stops when a round gains less than `tol` of the log score
   (1e-6 lands within a tenth of a nat of the maximum, a thousand times
-  sooner than 1e-8)."
+  sooner than 1e-8). Throws when the rows have no total weight."
   ^doubles [ps ys ws & {:keys [tol max-rounds] :or {tol 1e-6 max-rounds 1000}}]
   (let [n (count ps) m (count (first ps))
         lik (likelihoods ps ys)
-        ^doubles wr (double-array (map double ws))
-        tot (areduce wr i s 0.0 (+ s (aget wr i)))
-        step #(em-step lik wr tot n m %)
+        ^doubles wr (row-weights ws m n)
+        step #(em-step lik wr n m %)
         ll #(mix-loglik lik wr n m %)]
     (loop [k 0 ^doubles w (double-array m (/ 1.0 m)) l (ll (double-array m (/ 1.0 m)))]
       (let [^doubles w1 (step w) ^doubles w2 (step w1)
@@ -82,14 +111,18 @@
             nr (Math/sqrt (areduce r i s 0.0 (+ s (* (aget r i) (aget r i)))))
             nv (Math/sqrt (areduce v i s 0.0 (+ s (* (aget v i) (aget v i)))))
             a (if (pos? nv) (min -1.0 (- (/ nr nv))) -1.0)
-            ;; the extrapolated point, kept on the simplex, then one EM step to stabilise
-            x (double-array m)
-            _ (dotimes [j m] (aset x j (max 0.0 (+ (aget w j) (* -2.0 a (aget r j)) (* a a (aget v j))))))
-            sx (areduce x i s 0.0 (+ s (aget x i)))
-            _ (dotimes [j m] (aset x j (/ (aget x j) sx)))
-            x (step x)
-            lx (ll x) l2 (ll w2)
-            [w' l'] (if (>= lx l2) [x lx] [w2 l2])]
+            ;; the extrapolated point, kept on the simplex, then one EM step to
+            ;; stabilise. With a zero or non-finite total there is no such point,
+            ;; and the plain EM candidate below stands.
+            e (double-array m)
+            _ (dotimes [j m] (aset e j (max 0.0 (+ (aget w j) (* -2.0 a (aget r j)) (* a a (aget v j))))))
+            sx (areduce e i s 0.0 (+ s (aget e i)))
+            x (when (and (finite? sx) (pos? sx))
+                (let [x (double-array m)]
+                  (dotimes [j m] (aset x j (/ (aget e j) sx)))
+                  (step x)))
+            lx (if x (ll x) ##-Inf) l2 (ll w2)
+            [w' l'] (if (and x (finite? lx) (>= lx l2)) [x lx] [w2 l2])]
         (if (or (>= k max-rounds) (< (- l' l) (* tol (max 1.0 (Math/abs l)))))
           (if (>= l' l) w' w)
           (recur (inc k) w' l'))))))

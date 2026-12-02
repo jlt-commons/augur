@@ -68,16 +68,19 @@
       (/ (reduce + (map (fn [[a n]] (* a n)) per)) (double w)))))
 
 (defn avg-precision
-  "Area under the precision-recall curve, or nil without positives."
+  "Area under the precision-recall curve, or nil without positives. Scores
+  tied at a threshold are taken together, as one threshold: a threshold
+  that takes one of them takes them all, so the order the rows came in
+  does not matter."
   [scores labels]
   (finite! :avg-precision scores)
   (let [n-pos (count (filter true? labels))]
     (when (pos? n-pos)
-      (loop [xs (sort-by (comp - first) (map vector scores labels)) i 1 hits 0 acc 0.0]
-        (if-let [[[_ l] & more] (seq xs)]
-          (if l
-            (recur more (inc i) (inc hits) (+ acc (/ (inc hits) (double i))))
-            (recur more (inc i) hits acc))
+      (loop [groups (partition-by (comp double first) (sort-by (comp - first) (map vector scores labels))) i 0 hits 0 acc 0.0]
+        (if-let [[g & more] (seq groups)]
+          (let [seen (+ i (count g))
+                found (+ hits (count (filter second g)))]
+            (recur more seen found (+ acc (* (- found hits) (/ found (double seen))))))
           (/ acc n-pos))))))
 
 (defn recall-parts
@@ -437,20 +440,35 @@
                        (recur more (- miss dm) (+ area (* dt (- miss (* 0.5 dm))))))))]
         (- 1.0 area)))))
 
+(defn- nearest-shares
+  "The `k` of `cands` closest on `key`: [share candidate] for each, a
+  candidate tied with others at the cutoff taking an equal fraction of the
+  slots left among them, so the order the candidates came in does not
+  matter."
+  [key k cands]
+  (loop [[t & more] (partition-by key (sort-by key cands)) left (double k) out []]
+    (if (or (nil? t) (not (pos? left)))
+      out
+      (let [share (min 1.0 (/ left (count t)))]
+        (recur more (- left (count t)) (into out (map (fn [c] [share c]) t)))))))
+
 (defn matched-concordance
   "Signal beyond a benchmark: each event (rows {:period :p-model :p-bench
   :y}) is set against the `k` non-events of its period whose benchmark
   probabilities are closest to its own, and the share of those pairs the
-  model ranks the event above is returned (ties count a half). A model that
+  model ranks the event above is returned (ties count a half). Non-events
+  tied on the benchmark share the slots left at the cutoff. A model that
   knows only what the benchmark knows scores about 0.5. nil without events."
   [rows k]
   (let [pairs (for [[_ g] (group-by :period rows)
                     :let [neg (filter (complement :y) g)]
                     e (filter :y g)
-                    c (take k (sort-by #(Math/abs (- (double (:p-bench %)) (double (:p-bench e)))) neg))]
+                    :let [pb (double (:p-bench e))]
+                    [w c] (nearest-shares #(Math/abs (- (double (:p-bench %)) pb)) k neg)]
                 (let [a (double (:p-model e)) b (double (:p-model c))]
-                  (cond (> a b) 1.0 (= a b) 0.5 :else 0.0)))]
-    (when (seq pairs) (/ (reduce + pairs) (double (count pairs))))))
+                  [w (* w (cond (> a b) 1.0 (= a b) 0.5 :else 0.0))]))]
+    (when (seq pairs)
+      (/ (reduce + (map second pairs)) (reduce + (map first pairs))))))
 
 ;; --- predictive samples ----------------------------------------------------------------------
 

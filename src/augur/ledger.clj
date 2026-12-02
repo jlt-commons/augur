@@ -25,7 +25,8 @@
     :forget       the discount of a key's sums at each of its resolutions
     :calibration  `augur.calibrate` options (:edges :shrink :forget); each
                   resolution is learned as a batch of one, so its :forget
-                  applies per resolution of the key"
+                  applies per resolution of the key, under the :max-keys 1
+                  the ledger supplies for the key's own table"
   (:refer-clojure :exclude [empty keys resolve])
   (:require [augur.calibrate :as cal]))
 
@@ -51,13 +52,32 @@
     {:brier (* (- p o) (- p o)) :log (Math/log (if y q (- 1.0 q)))}))
 
 (defn- add-sums
-  "Sums s (nil for none) decayed by f, plus one forecast's scores."
-  [s f sc]
-  (let [{:keys [n brier log]} (or s {:n 0.0 :brier 0.0 :log 0.0})]
-    {:n (+ (* f n) 1.0) :brier (+ (* f brier) (:brier sc)) :log (+ (* f log) (:log sc))}))
+  "Sums s (nil for none) decayed by f, plus one forecast's scores sc and,
+  for a benchmark, the model's Brier m over the same resolution. The entry
+  keeps :model-brier only when it pairs one already, or is new, so that sum
+  always covers exactly the entry's :n rows."
+  ([s f sc]
+   (add-sums s f sc nil))
+  ([s f sc m]
+   (let [{:keys [n brier log model-brier]} (or s {:n 0.0 :brier 0.0 :log 0.0})]
+     (cond-> {:n (+ (* f n) 1.0)
+              :brier (+ (* f brier) (:brier sc))
+              :log (+ (* f log) (:log sc))}
+       (and (some? m) (or (nil? s) (some? model-brier)))
+       (assoc :model-brier (+ (* f (or model-brier 0.0)) m))))))
 
-(defn- fold-sums [a b]
-  (merge-with (fn [x y] (if (map? x) (merge-with fold-sums x y) (+ x y))) a b))
+(defn- fold-sums
+  "Sums b added into a, number by number; two entries fold the same way,
+  keeping :model-brier only when both pair one so the folded entry still
+  covers exactly its rows."
+  [a b]
+  (merge-with (fn [x y]
+                (if (map? x)
+                  (cond-> (fold-sums x y)
+                    (not (and (contains? x :model-brier) (contains? y :model-brier)))
+                    (dissoc :model-brier))
+                  (+ x y)))
+              a b))
 
 (defn- evict-keys
   "L with keys beyond :max-keys folded into ::other, least recent first."
@@ -117,14 +137,17 @@
   (let [L (need-ledger L)]
     (if-let [{:keys [key p bench x] made :at} (get-in L [:open id])]
       (let [{:keys [forget max-rows calibration]} (:opts L)
+            ;; the key's own table holds that one key, whatever :calibration says
+            calibration (assoc calibration :max-keys 1)
             y (boolean outcome)]
         (-> L
             (update :open dissoc id)
             (update-in [:by-key key] (fn [e]
-                                       (let [e (or e {})]
+                                       (let [e (or e {})
+                                             ms (scores p y)]
                                          (-> e
-                                             (assoc :sums (add-sums (:sums e) forget (scores p y)))
-                                             (assoc :bench (reduce-kv (fn [acc b pb] (assoc acc b (add-sums (get acc b) forget (scores pb y))))
+                                             (assoc :sums (add-sums (:sums e) forget ms))
+                                             (assoc :bench (reduce-kv (fn [acc b pb] (assoc acc b (add-sums (get acc b) forget (scores pb y) (:brier ms))))
                                                                       (or (:bench e) {}) (or bench {})))
                                              (assoc :cal (get (cal/learn (if-let [c (:cal e)] {key c} {}) [{:key key :p p :outcome y}] calibration) key))
                                              (assoc :rows (let [rows (conj (vec (:rows e)) (cond-> {:id id :p p :y y :at made :resolved at}
@@ -160,9 +183,11 @@
 
 (defn record
   "Key k's record: {:n the decayed count of resolved forecasts, :brier and
-  :log their decayed mean scores, :skill {bench Brier skill against it},
-  :reliability [[bin-centre rate n] ...], :open, :expired}. k may be
-  ::other, the keys folded away. nil scores without resolved forecasts."
+  :log their decayed mean scores, :skill {bench Brier skill against it,
+  over the rows the benchmark forecast: 1 - model-brier/brier of its paired
+  entry, absent when the entry pairs none}, :reliability [[bin-centre
+  rate n] ...], :open, :expired}. k may be ::other, the keys folded away.
+  nil scores without resolved forecasts."
   [L k]
   (let [{:keys [sums bench cal expired]} (get-in L [:by-key k])
         n (:n sums 0.0)
@@ -171,9 +196,9 @@
      :brier (some-> sums :brier mean)
      :log (some-> sums :log mean)
      :skill (into {} (for [[b s] bench
-                           :let [bb (:brier s)]
-                           :when (and (pos? n) (pos? bb))]
-                       [b (- 1.0 (/ (:brier sums) bb))]))
+                           :let [{:keys [brier model-brier]} s]
+                           :when (and (some? model-brier) (pos? brier))]
+                       [b (- 1.0 (/ model-brier brier))]))
      :reliability (if cal (reliability L cal) [])
      :open (count (filter #(= k (:key %)) (vals (:open L))))
      :expired (or expired 0)}))
