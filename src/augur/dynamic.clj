@@ -723,7 +723,9 @@
   rows share as issued, integrated over all the rows together
   (`joint-score`). So the evidence is the issued forecast's prequential
   score, with no hindsight (:issue) and no uncertainty paid once per row
-  (:sequential, but at issue). Rows need :issued and :issue-state. The
+  (:sequential, but at issue). Rows need :issued and :issue-state, and
+  may carry a serializable :issue-id naming their origin (on every row of
+  the period or on none; rows sharing one must carry equal states). The
   :stack and :synth rules, which read each row on its own, read :issued
   as under :issue.
 
@@ -1076,16 +1078,28 @@
   serializable :issue-id (a key, a string, a number) to say which origin it
   came from. Identity never merges two origins that happen to hold equal
   states, and a :issue-id must not either: it is the caller's statement of
-  origin, so two origins with equal states carry two ids."
+  origin, so two origins with equal states carry two ids.
+
+  Ids are all or nothing: a period in which some rows carry a :issue-id and
+  others do not is refused (ex-info), as is a :issue-id whose rows carry
+  :issue-states that are not equal (=): one origin issued one state, and
+  scoring the group under its first row's state would hide the mistake."
   [rows]
-  (let [by-id? (every? #(contains? % :issue-id) rows)
+  (let [tagged (count (filter #(contains? % :issue-id) rows))
+        by-id? (and (pos? tagged) (= tagged (count rows)))
         same? (if by-id? = identical?)
         kOf (if by-id? :issue-id :issue-state)]
+    (when (and (pos? tagged) (not by-id?))
+      (throw (ex-info "augur.dynamic: :evidence-at :issue-joint needs a :issue-id on every row of a period or on none"
+                      {:with-id tagged :rows (count rows)})))
     (reduce (fn [groups r]
               (let [st (or (:issue-state r)
                            (throw (ex-info "augur.dynamic: :evidence-at :issue-joint needs each row's :issue-state" {:row (dissoc r :issued)})))
                     k (kOf r)
                     i (first (keep-indexed (fn [i [k' _ _]] (when (same? k' k) i)) groups))]
+                (when (and i by-id? (not= st ((groups i) 1)))
+                  (throw (ex-info "augur.dynamic: rows sharing a :issue-id carry different :issue-states"
+                                  {:issue-id k})))
                 (if i (update-in groups [i 2] conj r) (conj groups [k st [r]]))))
             [] rows)))
 

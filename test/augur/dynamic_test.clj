@@ -1345,3 +1345,32 @@
 (is (close? [(/ 1.0 3.0) (/ -1.0 3.0)] (:m b') 1e-12))
 (is (= (:c a) (:c a')) "the variances stay")
 (is (= (:c b) (:c b')))))
+
+(deftest issue-ids-are-all-or-nothing-and-name-one-state
+  ;; :issue-id grouping applied only when every row of the period carried
+  ;; one, so a period mixing tagged and untagged rows silently fell back to
+  ;; identity grouping; and rows sharing an :issue-id but carrying different
+  ;; :issue-states were scored under the first row's state. Both are refused.
+  ;; States compare by value (=), as an EDN round trip makes equal copies.
+  (let [g (m/rng 21)
+        avg (d/averaged (two-models) {:forget 1.0 :evidence-at :issue-joint})
+        issue (fn [a id r] (cond-> (assoc r :issued (d/issued a (:x r) 0.0) :issue-state (d/issue-state a))
+                             id (assoc :issue-id id)))
+        ;; a second origin: the average a period later
+        later (d/step avg (mapv (partial issue avg nil) (rows (m/rng 5) 4 [0.5 1.0 0.0])))
+        period (vec (rows g 6 [0.5 1.0 0.0]))
+        [h t] (split-at 3 period)
+        tagged (vec (concat (map (partial issue avg :o1) h) (map (partial issue later :o2) t)))]
+    (testing "a period mixing rows with and without :issue-id"
+      (let [mixed (assoc-in tagged [4] (dissoc (tagged 4) :issue-id))]
+        (is (thrown-with-msg? Exception #"issue-id" (d/evidence avg mixed)))
+        (is (thrown-with-msg? Exception #"issue-id" (d/step avg mixed)))))
+    (testing "one :issue-id over two different states"
+      (let [clash (mapv #(assoc % :issue-id :o1) tagged)]
+        (is (thrown-with-msg? Exception #"issue-id" (d/evidence avg clash)))))
+    (testing "equal copies of one state under one id are one origin"
+      (let [copies (mapv #(update % :issue-state (fn [s] (clojure.edn/read-string (pr-str s)))) tagged)]
+        (is (= (d/evidence avg tagged) (d/evidence avg copies)))))
+    (testing "rows with no :issue-id keep identity grouping"
+      (let [bare (vec (concat (map (partial issue avg nil) h) (map (partial issue later nil) t)))]
+        (is (= (d/evidence avg tagged) (d/evidence avg bare)))))))
