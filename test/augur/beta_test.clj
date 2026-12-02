@@ -122,7 +122,7 @@
   ;; table's floor, so the switch is no jump.
   (doseq [c [5.0 999999.0]
           :let [w-s (central-edge c)
-                tbl @(sp/beta-logit-cdf c 1.0)
+                tbl (sp/beta-logit-cdf c 1.0)
                 noise (sp/beta-logit-noise c 1.0)
                 mode (sp/beta-logit-mode c 1.0)
                 table (fn [w] (sp/beta-logit-cdf-at tbl w))
@@ -310,3 +310,65 @@
     (is (= p (clojure.edn/read-string (pr-str p))))
     (is (= {:mean (beta/mean p) :interval (beta/interval p 0.9) :evidence (beta/evidence p)}
            (beta/explain p 0.9)))))
+
+;; --- PR #2 review regressions: small shapes, slow tails, degenerate arms ---------------------------
+
+(deftest a-uniform-arm-gives-the-other-arms-mean
+  ;; Against a uniform U, P(A > U) = E[A] = a / (a + b) and P(U > B) = 1 - E[B]
+  ;; = b / (a + b), exactly, whatever the shapes. Beta(1000, 0.001) is a point
+  ;; mass at 1 all but 1e-6 of the way: P(U > B) read 1.58e-9 for the 1e-6,
+  ;; as the cdf table had lost the mass below B's mode. The small probability
+  ;; is pinned relative to itself, the large one absolutely.
+  (let [u (beta/prior 1 1)]
+    (doseq [[a b] [[1000.0 0.001] [1e6 0.001] [0.001 1000.0] [100.0 0.001] [0.001 100.0] [3.0 7.0]]
+            :let [B (beta/prior a b)
+                  mean (/ a (+ a b))
+                  tail (/ b (+ a b))]]
+      (is (rel-close? 1e-9 tail (beta/prob-greater u B)) [a b :u-over-b tail (beta/prob-greater u B)])
+      (is (close? mean (beta/prob-greater B u) 1e-12) [a b :b-over-u mean (beta/prob-greater B u)]))))
+
+(deftest slowly-decaying-tails-are-resolved
+  ;; A tail decaying at a rate of 0.02 or less is tens of thousands of logits
+  ;; long, and a rule and its two halves spread over it miss a feature one
+  ;; logit wide near 0 in the same way and agree: P(Beta(0.001, 0.001) > U)
+  ;; read 0.500346 for 1/2. Closed forms: E[A] against a uniform, and
+  ;; Beta(1, b) against Beta(1, d), whose 1 - p are Beta(b, 1) and Beta(d, 1),
+  ;; P(A > B) = P(1 - B > 1 - A) = d / (b + d).
+  (let [u (beta/prior 1 1)]
+    (doseq [[a b] [[0.001 0.001] [0.01 0.01] [1.0 0.001] [100.0 0.001] [0.001 5.0] [0.02 0.02]]]
+      (is (close? (/ a (+ a b)) (beta/prob-greater (beta/prior a b) u) 1e-12) [a b :a-over-u])
+      (is (close? (/ b (+ a b)) (beta/prob-greater u (beta/prior a b)) 1e-12) [a b :u-over-a])))
+  (doseq [[b d] [[0.001 0.002] [0.02 0.01] [0.001 1.0]]]
+    (is (close? (/ d (+ b d)) (beta/prob-greater (beta/prior 1 b) (beta/prior 1 d)) 1e-12) [b d])))
+
+(deftest small-shape-comparisons-stay-inside-their-budget
+  ;; Beta(100, 0.001) against a uniform took 12.5 s and spent the whole
+  ;; 20000-leaf budget; Beta(0.5, 1e5) against Beta(3.5, 99997.5) 1.26 s.
+  ;; Pinned by a generous wall clock (each runs in milliseconds now), and by
+  ;; the answer where it is known.
+  (let [t0 (System/nanoTime)
+        p (beta/prob-greater (beta/prior 100 0.001) (beta/prior 1 1))
+        q (beta/prob-greater (beta/prior 0.5 1e5) (beta/prior 3.5 99997.5))
+        ms (/ (- (System/nanoTime) t0) 1e6)]
+    (is (close? (/ 100.0 100.001) p 1e-12))
+    (is (< 0.0 q 1.0) q)
+    (is (< ms 2000.0) [ms "both comparisons in well under two seconds"])))
+
+(deftest degenerate-arms-are-point-masses
+  ;; An infinite shape is the limit of the beta: Beta(inf, b) is a point mass
+  ;; at 1 and Beta(a, inf) one at 0. A point mass at 1 beats any arm with
+  ;; mass below 1 (it read 0.0); ties between point masses count half, as
+  ;; the same posterior against itself does, so P(A > B) + P(B > A) = 1.
+  (let [one (beta/prior 1 1) hi {:kind :beta :a ##Inf :b 2.0} lo {:kind :beta :a 2.0 :b ##Inf}]
+    (is (= 1.0 (beta/prob-greater hi one)))
+    (is (= 0.0 (beta/prob-greater one hi)))
+    (is (= 0.0 (beta/prob-greater lo one)))
+    (is (= 1.0 (beta/prob-greater one lo)))
+    (is (= 1.0 (beta/prob-greater hi lo)))
+    (is (= 0.0 (beta/prob-greater lo hi)))
+    (is (= 0.5 (beta/prob-greater hi {:a ##Inf :b 7.0})) "two point masses at 1 tie")
+    (is (= 0.5 (beta/prob-greater lo {:a 3.0 :b ##Inf})) "two point masses at 0 tie"))
+  (testing "shapes that are no distribution are refused"
+    (doseq [bad [{:a ##Inf :b ##Inf} {:a 0.0 :b 1.0} {:a -1.0 :b 1.0} {:a ##NaN :b 1.0} {:a 1.0 :b nil}]]
+      (is (thrown-with-msg? Exception #"prob-greater" (beta/prob-greater bad (beta/prior 1 1))) bad)
+      (is (thrown-with-msg? Exception #"prob-greater" (beta/prob-greater (beta/prior 1 1) bad)) bad))))

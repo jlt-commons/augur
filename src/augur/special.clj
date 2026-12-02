@@ -180,14 +180,29 @@
   x, which is 1 to far beyond double precision once x has underflowed. The
   switch between the fraction and its complement is Numerical Recipes';
   the complement's argument 1 - x = σ(-w) is read there as expit(-w), not
-  as 1 - x."
-  ^double [^double a ^double b ^double w]
-  (let [x (m/expit w)
-        front (Math/exp (+ (- (m/log-beta a b))
-                          (* a (log-sigma w)) (* b (log-sigma (- w)))))]
-    (if (< x (/ (+ a 1.0) (+ a b 2.0)))
-      (/ (* front (beta-cf a b x)) a)
-      (- 1.0 (/ (* front (beta-cf b a (m/expit (- w)))) b)))))
+  as 1 - x. Returns a function of w for one shape, its ln B(a, b) taken
+  once."
+  [^double a ^double b]
+  (let [neg-log-beta (- (m/log-beta a b))
+        switch (/ (+ a 1.0) (+ a b 2.0))]
+    (fn ^double [^double w]
+      (let [x (m/expit w)
+            front (Math/exp (+ neg-log-beta (* a (log-sigma w)) (* b (log-sigma (- w)))))]
+        (if (< x switch)
+          (/ (* front (beta-cf a b x)) a)
+          (- 1.0 (/ (* front (beta-cf b a (m/expit (- w)))) b)))))))
+
+(defn beta-inc-at-logit-fn
+  "`beta-inc-at-logit` for one shape, as a function of w: what a caller
+  reading one cdf at many logits takes, as it pays for ln B(a, b) once.
+  The same arithmetic, so the same digits."
+  [a b]
+  (let [lower (beta-lower-at-logit a b) upper (beta-lower-at-logit b a)]
+    (fn ^double [^double w]
+      (cond
+        (Double/isNaN w) Double/NaN
+        (<= w 0.0) (lower w)
+        :else (- 1.0 (upper (- w)))))))
 
 (defn beta-inc-at-logit
   "The regularized incomplete beta I_x(a, b) at x = σ(w), read at the
@@ -199,8 +214,8 @@
   ^double [^double a ^double b ^double w]
   (cond
     (Double/isNaN w) Double/NaN
-    (<= w 0.0) (beta-lower-at-logit a b w)
-    :else (- 1.0 (beta-lower-at-logit b a (- w)))))
+    (<= w 0.0) ((beta-lower-at-logit a b) w)
+    :else (- 1.0 ((beta-lower-at-logit b a) (- w)))))
 
 (defn beta-sf-at-logit
   "1 - I_x(a, b) at x = σ(w), the upper tail, to relative accuracy however
@@ -208,8 +223,8 @@
   ^double [^double a ^double b ^double w]
   (cond
     (Double/isNaN w) Double/NaN
-    (>= w 0.0) (beta-lower-at-logit b a (- w))
-    :else (- 1.0 (beta-lower-at-logit a b w))))
+    (>= w 0.0) ((beta-lower-at-logit b a) (- w))
+    :else (- 1.0 ((beta-lower-at-logit a b) w))))
 
 (defn t-cdf
   "The cdf of Student's t with nu degrees of freedom."
@@ -314,10 +329,10 @@
 
 (declare beta-logit-mode)
 
-(defn beta-logit-log-density
-  "ln of Beta(a, b)'s density in logit space: with p = σ(w) and the Jacobian
-  dp/dw = σ(w) σ(-w) folded in, a ln σ(w) + b ln σ(-w) - ln B(a, b), written
-  relative to its mode w* = ln(a/b) as
+(defn beta-logit-log-density-fn
+  "ln of Beta(a, b)'s density in logit space, as a function of w: with p =
+  σ(w) and the Jacobian dp/dw = σ(w) σ(-w) folded in, a ln σ(w) + b ln σ(-w)
+  - ln B(a, b), written relative to its mode w* = ln(a/b) as
 
     ln g(w*) + (a - b) D(w, w*) + b S(w, w*),
 
@@ -328,14 +343,32 @@
   log-sigmas to 1e-16 and multiplies by 1e6, a 1e-10 noise in g that no
   relative tolerance can resolve. The constant ln g(w*) carries whatever
   error ln B(a, b) has (its three log-gammas cancel to 1e-9 at a = b = 1e6);
-  the integrators below divide by the mass they measure, which cancels it."
+  the integrators below divide by the mass they measure, which cancels it.
+
+  For a < b it is the mirror image, Beta(b, a) at -w, the same function:
+  written as above, a slow tail toward -inf (rate a, Beta(0.001, 1000))
+  is the sum of two terms of size b|w| that cancel to a|w|, and their
+  rounding, 1e-16 b|w|, swamps the density's own; mirrored, the two terms
+  share a sign. The constants (w*, ln B, the two ln σ(±w*)) are taken
+  once, for a caller reading the density at many logits."
+  [a b]
+  (if (< a b)
+    (let [mirror (beta-logit-log-density-fn b a)]
+      (fn ^double [^double w] (mirror (- w))))
+    (let [w* (beta-logit-mode a b)
+          a-b (- a b)
+          at-mode (* a (log-sigma w*))
+          at-mode' (* b (log-sigma (- w*)))
+          neg-log-beta (- (m/log-beta a b))]
+      (fn ^double [^double w]
+        (+ (* a-b (log-sigma-diff w w*))
+           (* b (log-sigma-diff-sum w w*))
+           at-mode at-mode' neg-log-beta)))))
+
+(defn beta-logit-log-density
+  "`beta-logit-log-density-fn` of Beta(a, b), read at w."
   ^double [^double a ^double b ^double w]
-  (let [w* (beta-logit-mode a b)]
-    (+ (* (- a b) (log-sigma-diff w w*))
-       (* b (log-sigma-diff-sum w w*))
-       (* a (log-sigma w*))
-       (* b (log-sigma (- w*)))
-       (- (m/log-beta a b)))))
+  ((beta-logit-log-density-fn a b) w))
 
 (defn beta-logit-mode
   "Where that density peaks, for every a, b > 0: ln(a / b), as the log of the
@@ -352,14 +385,53 @@
   ^double [^double a ^double b]
   (Math/sqrt (+ (/ a) (/ b))))
 
+(defn- bisect-fall
+  "A logit in [outer, inner] where the monotone `fall` has reached `drop`:
+  `outer` is a point whose fall exceeds it and `inner` the mode, whose fall
+  is 0; bisection until the fall is within 1/4 below `drop` (no range edge
+  needs it closer), at most 60 halvings, or `outer` itself when its fall is
+  already within it."
+  [fall drop outer inner]
+  (if (<= (fall outer) drop)
+    outer
+    (loop [o outer in inner k 0]
+      (let [mid (* 0.5 (+ o in))]
+        (if (or (>= k 60) (= mid o) (= mid in))
+          in
+          (let [f (fall mid)]
+            (cond
+              (> f drop) (recur mid in (inc k))
+              (>= f (- drop 0.25)) mid
+              :else (recur o mid (inc k)))))))))
+
 (defn beta-logit-range
-  "[lo hi] in logit space holding all but e^-40 of Beta(a, b): the mode and,
-  each way, 40 of the larger of the scale and the reciprocal of that tail's
-  decay rate, a toward -inf and b toward +inf, since the log density falls
-  off linearly at those rates far from the mode and quadratically near it."
-  [a b]
-  (let [mode (beta-logit-mode a b) s (beta-logit-scale a b)]
-    [(- mode (* 40.0 (max s (/ a)))) (+ mode (* 40.0 (max s (/ b))))]))
+  "[lo hi] in logit space holding all but about e^-40 of Beta(a, b): each
+  end where the log density has fallen 40 below its peak. The log density
+  is concave, so the mass beyond a point where it has fallen by f is at
+  most e^-f / (1 - e^-f) of the mass between it and the mode. The point is
+  found by bisection from a bracket: the mode and, each way, 40 of the
+  larger of the scale and the reciprocal of that tail's decay rate (a
+  toward -inf, b toward +inf), doubled until the fall there exceeds 40.
+  That bracket alone was the range once, and is far too wide on the steep
+  side of a small-shape density, where the scale is set by the small shape:
+  Beta(1000, 0.001)'s reached 1250 below a mode the density falls e^-40
+  from within 11, and a 10-point rule over it saw only underflow. `fall`,
+  when given, replaces the 40 (a cdf table read e^-15 below the peak needs
+  its range e^-55 deeper still for the mass beyond it not to show)."
+  ([a b] (beta-logit-range a b 40.0))
+  ([a b fall-to]
+  (let [mode (beta-logit-mode a b)
+        s (beta-logit-scale a b)
+        ld (beta-logit-log-density-fn a b)
+        peak (ld mode)
+        fall (fn [^double w] (- peak (ld w)))
+        edge (fn [^double step]
+               (loop [d step k 0]
+                 (let [o (+ mode d)]
+                   (if (or (>= k 64) (Double/isInfinite o) (> (fall o) fall-to))
+                     (bisect-fall fall fall-to o mode)
+                     (recur (* 2.0 d) (inc k))))))]
+    [(edge (- (* 40.0 (max s (/ a))))) (edge (* 40.0 (max s (/ b))))])))
 
 ;; --- adaptive Gauss-Legendre in one dimension -----------------------------------------------------------------
 
@@ -423,11 +495,13 @@
   pointwise estimate, at a few points, Beta(5, 1) at w = -6.9 among them),
   while a panel the rule cannot resolve improves by a large factor with
   every cut and is never caught. Smooth integrands converge in a handful
-  of cuts per scale, tails included; u = v gives no leaves."
+  of cuts per scale, tails included; u = v gives no leaves. `top`, when
+  given, is the 10-point rule over [u, v] already taken by the caller."
   ([g u v noise] (adaptive-panels g u v noise nil))
-  ([g u v noise floor]
+  ([g u v noise floor] (adaptive-panels g u v noise floor nil))
+  ([g u v noise floor top]
    (let [nz (fn [^double w] (if (ifn? noise) (noise w) noise))
-         top (rule-10-on g u v)
+         top (or top (rule-10-on g u v))
          floor (or floor (if (and (= top top) (not (below-normal? top)) (pos? (nz u)))
                           (* (nz u) (Math/abs top))
                           1e-300))
@@ -455,94 +529,121 @@
                      (into l r')))))]
      (if (= u v) [] (sub u v top 0 20000 nil)))))
 
+(defn beta-logit-breakpoints
+  "Initial breakpoints for integrating against Beta(a, b) in logit space:
+  ±1, ±2, ... ±32 when a tail decays at a rate under 1 (min(a, b) < 1), none
+  otherwise. Such a tail is up to tens of thousands of logits long, while
+  ln σ(±w) bends within a few logits of 0: a panel that long and its two
+  halves miss that bend alike, agree, and are kept unresolved (Beta(0.001,
+  0.001) against a uniform read 0.500346 for 1/2). Past 32 the bend is
+  e^-32 of the slope and no panel can miss it by more."
+  [a b]
+  (if (< (min a b) 1.0)
+    [-32.0 -16.0 -8.0 -4.0 -2.0 -1.0 1.0 2.0 4.0 8.0 16.0 32.0]
+    []))
+
+(defn adaptive-panels-over
+  "`adaptive-panels` over [u, v] cut first at each of `splits` inside it,
+  every piece held to one floor: `noise` at u times the summed 10-point
+  rules of the pieces (1e-300 when that is NaN or sub-normal), so a piece
+  of the tail is resolved relative to the whole, not to itself."
+  [g u v noise splits]
+  (let [pts (vec (concat [u] (sort (distinct (filter #(< u % v) splits))) [v]))
+        pieces (partition 2 1 pts)
+        nz (if (ifn? noise) (noise u) noise)
+        tops (mapv (fn [[lo hi]] (rule-10-on g lo hi)) pieces)
+        top (reduce + 0.0 tops)
+        floor (if (and (= top top) (not (below-normal? top)) (pos? nz))
+                (* nz (Math/abs top))
+                1e-300)]
+    (if (= u v)
+      []
+      (vec (mapcat (fn [[lo hi] t] (adaptive-panels g lo hi noise floor t)) pieces tops)))))
+
 (defn adaptive-integral
-  "The integral of g over [u, v] as the sum of `adaptive-panels`' leaves,
-  each its own two 10-point rules, so the value carries the halves' accuracy.
-  `noise` is the integrand's own relative rounding (see `adaptive-panels`);
-  a smooth integrand exact to the last digit takes the default 1e-15.
-  `split`, when within (u, v), is an initial breakpoint: a panel with a
-  concentrated integrand's peak at one end resolves far faster than one
-  straddling it."
+  "The integral of g over [u, v] as the sum of `adaptive-panels-over`'s
+  leaves, each its own two 10-point rules, so the value carries the halves'
+  accuracy. `noise` is the integrand's own relative rounding (see
+  `adaptive-panels`); a smooth integrand exact to the last digit takes the
+  default 1e-15. `splits`, a number or a collection, are initial
+  breakpoints (those within (u, v) are used): a panel with a concentrated
+  integrand's peak at one end resolves far faster than one straddling it,
+  and a feature far narrower than the span is found only if a breakpoint
+  lands near it."
   (^double [g ^double u ^double v] (adaptive-integral g u v 1e-15))
-  (^double [g ^double u ^double v noise] (adaptive-integral g u v noise u))
-  (^double [g ^double u ^double v noise ^double split]
-   (letfn [(sum-leaves [^double lo ^double hi]
-             (reduce (fn [^double s leaf] (+ s (leaf 3) (leaf 4))) 0.0 (adaptive-panels g lo hi noise)))]
-     (if (< u split v)
-       (+ (sum-leaves u split) (sum-leaves split v))
-       (sum-leaves u v)))))
+  (^double [g ^double u ^double v noise] (adaptive-integral g u v noise []))
+  (^double [g ^double u ^double v noise splits]
+   (reduce (fn [^double s leaf] (+ s (leaf 3) (leaf 4))) 0.0
+           (adaptive-panels-over g u v noise (if (number? splits) [splits] splits)))))
 
 ;; --- the beta cdf in logit space -------------------------------------------------------------------
-
-(defn- bisect-fall
-  "The logit in [outer, inner] where the monotone `fall` crosses `drop`:
-  `outer` is a point whose fall exceeds it and `inner` the mode, whose fall
-  is 0; 60 halvings, or `outer` itself when its fall is already within it."
-  [fall drop outer inner]
-  (if (<= (fall outer) drop)
-    outer
-    (loop [o outer in inner k 0]
-      (if (>= k 60)
-        in
-        (let [mid (* 0.5 (+ o in))]
-          (if (> (fall mid) drop)
-            (recur mid in (inc k))
-            (recur o mid (inc k))))))))
 
 (defn beta-logit-central-range
   "[lo hi] in logit space where Beta(a, b)'s density is within `drop` of its
   peak: the mode and, each way, the logit at which ln g has fallen by
-  `drop`, by bisection on the concave log density between the mode and the
-  end of `beta-logit-range`, whose fall is 40 or more. The cdf table below
-  is exact to a few 1e-14 relative here and loses digits beyond it, as its
-  leaves are then kept only for being under its floor."
+  `drop` (to within 1/4), by bisection on the concave log density between
+  the mode and the end of `beta-logit-range`, whose fall is 40. The cdf
+  table below is exact to a few 1e-14 relative here and loses digits
+  beyond it, as its leaves are then kept only for being under its floor."
   [a b drop]
   (let [mode (beta-logit-mode a b)
-        peak (beta-logit-log-density a b mode)
-        fall (fn [^double w] (- peak (beta-logit-log-density a b w)))
+        ld (beta-logit-log-density-fn a b)
+        peak (ld mode)
+        fall (fn [^double w] (- peak (ld w)))
         [lo hi] (beta-logit-range a b)]
     [(bisect-fall fall drop lo mode) (bisect-fall fall drop hi mode)]))
 
-(defn beta-logit-cdf
-  "Beta(a, b)'s cdf over logit space as a cumulative table, built on first
-  use: the adaptive leaves of its stable logit-space density over
-  `beta-logit-range`, split at the mode, with the mass below each of them,
-  and the total. The lower tail is kept at its own scale rather than
-  rounded to 0, and the upper tail is the table's own mass rather than 1
-  minus something, so a concentrated posterior's cdf loses no digit
-  anywhere; normalizing by the total is what makes the result exact under a
-  constant error in ln B.
+(def ^:private table-fall
+  "How far below its peak the density falls at the ends of a cdf table: 80,
+  so the mass the table leaves out is e^-65 of its cdf where that density
+  has fallen 15, the edge of the central range a consumer reads it over (at
+  the 40 that `beta-logit-range` gives an integral, that share was e^-25,
+  1.1e-11 relative at the edge)."
+  80.0)
 
-  Stopping rule: `adaptive-panels`' over the density with `beta-logit-noise`
+(defn beta-logit-cdf
+  "Beta(a, b)'s cdf over logit space as a cumulative table, a map built when
+  called (tens of leaves, a millisecond or less; a caller reading one arm's
+  cdf against many others keeps the map): the adaptive leaves of its stable
+  logit-space density over `beta-logit-range` to a fall of `table-fall`,
+  split at the mode and at `beta-logit-breakpoints`, with the mass below
+  each of them, and the total. The lower tail is kept at its own scale
+  rather than rounded to 0, and the upper tail is the table's own mass
+  rather than 1 minus something, so a concentrated posterior's cdf loses no
+  digit anywhere; normalizing by the total is what makes the result exact
+  under a constant error in ln B.
+
+  Stopping rule: `adaptive-panels-over` the density with `beta-logit-noise`
   as its relative tolerance, each of the two halves ([lo, mode], [mode, hi])
   with the floor that is that noise times the half's own mass: a panel
   kept once its halves agree with it to within max(floor, that noise read
   at the panel's mid times its mass), when rounding-limited, after 50
   cuts, when its mass is NaN or sub-normal or its midpoint coincides with
-  an end, or at 20000 leaves in its half. Measured
-  against closed forms, the table's relative error is a few 1e-14 over
-  `beta-logit-central-range` and grows like e^drop beyond it (2e-11 at a
-  drop of 15, 8e-5 at 30), since a leaf under the floor is one rule on a
-  span up to 40 wide: a consumer takes `beta-inc` beyond that range, and
-  `augur.beta/prob-greater` does. Unrepresentable limiting case: past
-  a + b of about 3e9 the density's own relative rounding exceeds 1e-12, so
-  no integration can return the probability to 1e-12."
+  an end, or at 20000 leaves in a piece. Measured against closed forms and
+  brute-force integrals, the table's relative error is a few 1e-15 over
+  `beta-logit-central-range` at a fall of 15, its edge included, and grows
+  quickly beyond it (8e-7 four logits past that edge for Beta(5, 1)), since
+  a leaf under the floor is one rule on a wide span: a consumer takes
+  `beta-inc` beyond that range, and `augur.beta/prob-greater` does. Unrepresentable limiting
+  case: past a + b of about 3e9 the density's own relative rounding exceeds
+  1e-12, so no integration can return the probability to 1e-12."
   [a b]
-  (delay
-   (let [g (fn [^double w] (Math/exp (beta-logit-log-density a b w)))
-         [lo hi] (beta-logit-range a b)
-         mode (beta-logit-mode a b)
-         noise (beta-logit-noise a b)
-         ;; the mode is an initial breakpoint: a panel straddling the peak of
-         ;; a concentrated density is resolved far more slowly than one with
-         ;; the peak at an end, and a symmetric one straddling its mode can
-         ;; spend its whole budget before either half is accepted
-         leaves (if (< lo mode hi)
-                  (into (vec (adaptive-panels g lo mode noise))
-                        (adaptive-panels g mode hi noise))
-                  (adaptive-panels g lo hi noise))
-         cum (vec (reductions + 0.0 (map (fn [leaf] (+ (leaf 3) (leaf 4))) leaves)))]
-     {:g g :leaves leaves :cum cum :lo lo :hi hi :total (peek cum)})))
+  (let [ld (beta-logit-log-density-fn a b)
+        g (fn [^double w] (Math/exp (ld w)))
+        [lo hi] (beta-logit-range a b table-fall)
+        mode (beta-logit-mode a b)
+        noise (beta-logit-noise a b)
+        splits (beta-logit-breakpoints a b)
+        ;; the mode is an initial breakpoint: a panel straddling the peak of
+        ;; a concentrated density is resolved far more slowly than one with
+        ;; the peak at an end, and a symmetric one straddling its mode can
+        ;; spend its whole budget before either half is accepted
+        leaves (if (< lo mode hi)
+                 (into (adaptive-panels-over g lo mode noise splits)
+                       (adaptive-panels-over g mode hi noise splits))
+                 (adaptive-panels-over g lo hi noise splits))
+        cum (vec (reductions + 0.0 (map (fn [leaf] (+ (leaf 3) (leaf 4))) leaves)))]
+    {:g g :leaves leaves :cum cum :lo lo :hi hi :total (peek cum)}))
 
 (defn beta-logit-cdf-at
   "The realized table's cdf at w, in [0, 1]: 0 below its range, 1 above,

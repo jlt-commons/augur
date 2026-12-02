@@ -91,6 +91,72 @@
 
 ;; --- PR #2 review regressions ---------------------------------------------------------------------
 
+(deftest the-logit-range-is-as-wide-as-the-density-not-its-small-shape
+  ;; Beta(1000, 0.001)'s curvature at the mode gives a scale of sqrt(1/a + 1/b)
+  ;; = 31.6, set by the small shape, but below the mode the density falls
+  ;; through e^-40 within a few units: a range 1250 wide there put every node
+  ;; of the first rule where the density underflows, and the table kept the
+  ;; whole lower half as one leaf of mass 0. Each end must sit where the log
+  ;; density has fallen by about 40 (the e^-40 the range promises), no further.
+  (doseq [[a b] [[1000.0 0.001] [0.001 1000.0] [1e6 0.001] [15.0 7.0] [0.5 1e5] [1.0 1.0]]]
+    (let [[lo hi] (sp/beta-logit-range a b)
+          mode (sp/beta-logit-mode a b)
+          peak (sp/beta-logit-log-density a b mode)
+          fall #(- peak (sp/beta-logit-log-density a b %))]
+      (is (< lo mode hi) [a b lo hi])
+      (is (<= 39.0 (fall lo) 41.0) [a b :lo lo (fall lo)])
+      (is (<= 39.0 (fall hi) 41.0) [a b :hi hi (fall hi)]))))
+
+(defn- brute-cdf
+  "Beta(a, b)'s cdf at logit w by brute force, independent of the library's
+  density and integrator: its logit density written directly, exp(a ln σ(t)
+  + b ln σ(-t)) (accurate here, where a ln σ(t) is O(1) and b is small), the
+  normalizing constant left out as it cancels, and 20-point Gauss-Legendre
+  on 400 equal panels over each of [0, w], [w, 40], [40, 1e3], [1e3, 1e4],
+  [1e4, 1e5]. Below 0 these shapes have no mass a double sees, and beyond
+  1e5 the slow tail is e^-100 of it."
+  [a b w]
+  (let [ls (fn [t] (- (min t 0.0) (Math/log1p (Math/exp (- (Math/abs t))))))
+        g (fn [t] (Math/exp (+ (* a (ls t)) (* b (ls (- t))))))
+        [xs ws] (sp/gauss-legendre 20)
+        integ (fn [lo hi]
+                (let [h (/ (- hi lo) 400.0)]
+                  (reduce + (for [i (range 400) [x wt] (map vector xs ws)
+                                  :let [c (+ lo (* (+ i 0.5) h))]]
+                              (* 0.5 h wt (g (+ c (* 0.5 h x))))))))
+        below (integ 0.0 w)]
+    (/ below (+ below (integ w 40.0) (integ 40.0 1e3) (integ 1e3 1e4) (integ 1e4 1e5)))))
+
+(deftest the-cdf-table-keeps-the-mass-below-a-small-shape-mode
+  ;; The table's cdf of Beta(1e6, 0.001) at w = 21.72 read 0.00146 for
+  ;; 0.0073017: the lower half of the table had been dropped. The table is
+  ;; read over the central range, where the density is within e^-15 of its
+  ;; peak (`augur.beta/prob-greater` takes the incomplete beta beyond), so
+  ;; each point there is checked against a brute-force integral, both arms.
+  ;; The table agrees with it to about 1e-11 relative (the incomplete beta,
+  ;; whose ln B at a + b = 1e6 is good to about 1e-10, only to 1.2e-7).
+  (doseq [[a b ws] [[1e6 0.001 [15.0 18.0 21.72 25.0 100.0]]
+                    [1000.0 0.001 [5.0 8.0 13.8 20.0 200.0]]]]
+    (let [tbl (sp/beta-logit-cdf a b)
+          mirror (sp/beta-logit-cdf b a)
+          [clo chi] (sp/beta-logit-central-range a b 15.0)]
+      (doseq [w ws]
+        (let [want (brute-cdf a b w)]
+          (is (<= clo w chi) [a b w "inside the central range"])
+          (is (< (Math/abs (- (sp/beta-logit-cdf-at tbl w) want)) (* 1e-9 want))
+              [a b w want (sp/beta-logit-cdf-at tbl w)])
+          (is (< (Math/abs (- (- 1.0 (sp/beta-logit-cdf-at mirror (- w))) want)) (max 1e-15 (* 1e-9 want)))
+              [b a (- w) "the mirror image"]))))))
+
+(deftest cdf-tables-stay-small
+  ;; Beta(0.001, 1000), the mirror of a 12-leaf table, spent the whole
+  ;; 20000-leaf budget on the rounding of a log density whose two large
+  ;; terms cancel (written with the larger shape first they share a sign),
+  ;; and Beta(0.5, 1e5) took 3172 leaves. A table is built per call, so its
+  ;; size is its cost.
+  (doseq [[a b] [[0.001 1000.0] [1000.0 0.001] [0.5 1e5] [1e5 0.5] [3.5 99997.5] [100.0 0.001] [1e6 1e6]]]
+    (is (< (count (:leaves (sp/beta-logit-cdf a b))) 200) [a b (count (:leaves (sp/beta-logit-cdf a b)))])))
+
 (deftest the-continued-fractions-converge-for-large-shapes
   ;; The fractions and the series stopped after 1000 terms and returned what
   ;; they had: I_1/2(1e8, 1e8), exactly 1/2 by symmetry, read 0.50013, and
