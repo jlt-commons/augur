@@ -108,3 +108,10 @@
   (testing "no weighted rows: there is no optimum to report"
     (is (explains-zero-weight? pool/pool-weights) "pool-weights")
     (is (explains-zero-weight? pool/pool-weights-ml) "pool-weights-ml")))
+
+(deftest an-empty-pool-says-what-is-missing
+  ;; with no rows the forecaster count is read from a first row that is not
+  ;; there, and the refusal said the pool had no forecaster
+  (doseq [f [pool/pool-weights pool/pool-weights-ml]]
+    (is (thrown-with-msg? Exception #"at least one row" (f [] [] [])))
+    (is (thrown-with-msg? Exception #"at least one forecaster" (f [[]] [true] [1.0])))))

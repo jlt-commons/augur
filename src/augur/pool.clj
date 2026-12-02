@@ -59,10 +59,13 @@
         s))))
 
 (defn- row-weights
-  "The rows' weights as doubles for a pool of m forecasters. A pool with no
-  forecaster, or whose rows have no total weight, has no likelihood to
-  maximize, and is refused rather than given weights that mean nothing."
-  ^doubles [ws m]
+  "The rows' weights as doubles for a pool of m forecasters over n rows. A
+  pool with no rows (whose forecaster count, read from the first row, is
+  then 0 too), no forecaster, or rows of no total weight has no likelihood
+  to maximize, and is refused rather than given weights that mean nothing."
+  ^doubles [ws m n]
+  (when (zero? n)
+    (throw (ex-info "A pool needs at least one row" {:rows n})))
   (when (zero? m)
     (throw (ex-info "A pool needs at least one forecaster" {:forecasters m})))
   (let [^doubles wr (double-array (map double ws))
@@ -82,7 +85,7 @@
   ^doubles [ps ys ws & {:keys [iterations] :or {iterations 200}}]
   (let [n (count ps) m (count (first ps))
         lik (likelihoods ps ys)
-        ^doubles wr (row-weights ws m)]
+        ^doubles wr (row-weights ws m n)]
     (loop [k 0 w (double-array m (/ 1.0 m))]
       (if (< k iterations) (recur (inc k) (em-step lik wr n m w)) w))))
 
@@ -96,7 +99,7 @@
   ^doubles [ps ys ws & {:keys [tol max-rounds] :or {tol 1e-6 max-rounds 1000}}]
   (let [n (count ps) m (count (first ps))
         lik (likelihoods ps ys)
-        ^doubles wr (row-weights ws m)
+        ^doubles wr (row-weights ws m n)
         step #(em-step lik wr n m %)
         ll #(mix-loglik lik wr n m %)]
     (loop [k 0 ^doubles w (double-array m (/ 1.0 m)) l (ll (double-array m (/ 1.0 m)))]
