@@ -1456,3 +1456,60 @@
         w (d/weights cs)]
     (is (false? (:cs-all-live cs)))
     (is (< (Math/abs (- (/ (:noise w) (:base w)) 2.0)) 1e-5) w)))
+
+(deftest common-support-takes-the-leader-form-only
+  (doseq [cs [{:base :base} {:base :base :form :least-squares} {:base :base :form nil}]]
+    (is (thrown? clojure.lang.ExceptionInfo (d/averaged (cs-models) {:forget 0.99 :common-support cs})) cs)))
+
+(defn- leader-weights
+  "The weights the leader form gives from `logw` {model log weight before
+  normalizing}: normalized, then the 1e-6 share spread evenly."
+  [logw]
+  (let [top (apply max (vals logw)) e (update-vals logw #(Math/exp (- % top))) z (reduce + (vals e)) n (count e)]
+    (update-vals e #(+ (* (- 1.0 1e-6) (/ % z)) (/ 1e-6 n)))))
+
+(deftest the-leader-changes-hands
+  ;; :early leads the base for 30 periods; then its signal goes dead and
+  ;; :sig's takes over: :sig's record against the base overtakes :early's,
+  ;; it becomes the leader, and the others are judged against it directly
+  (let [g (m/rng 8)
+        periods (vec (for [t (range 90)]
+                       (vec (for [_ (range 40)]
+                              (let [e (m/normal! g) s (m/normal! g) on? (>= t 30)
+                                    y (< (m/next-double! g) (m/expit (+ -1.0 (if on? (* 1.5 s) (* 1.0 e)))))]
+                                {:x [1.0 e (if on? s 0.0) 0.0] :y y :live (if on? #{:base :early :sig} #{:base :early})})))))
+        steps (reductions d/step (d/averaged (cs-models) {:forget 0.99 :common-support {:base :base :form :leader}}) periods)
+        lead (fn [avg] (let [vb (fn [k] (if (= k :base) 0.0
+                                            (let [[a _ :as pk] (#'d/pair-key k :base) v (double (get-in avg [:cs-d pk] 0.0))]
+                                              (if (= a k) v (- v)))))]
+                         (apply max-key vb [:base :early :sig :noise])))]
+    (is (= :early (lead (nth steps 30))))
+    (is (= :sig (lead (last steps))))
+    (doseq [avg (rest steps) :let [w (d/weights avg)]]
+      (is (every? #(and (Double/isFinite %) (pos? %)) (vals w)) w)
+      (is (< (Math/abs (- 1.0 (reduce + (vals w)))) 1e-9) w))
+    (testing "after the change, each weight is its record against :sig on their shared rows"
+      (let [avg (last steps)
+            rec (fn [j k] (if (= j k) 0.0 (let [[a _ :as pk] (#'d/pair-key j k) v (double (get-in avg [:cs-d pk] 0.0))] (if (= a j) v (- v)))))
+            ;; :noise was never live: through the base
+            want (leader-weights {:sig 0.0 :early (rec :early :sig) :base (rec :base :sig) :noise (+ 0.0 (rec :base :sig))})]
+        (doseq [[k v] want] (is (< (Math/abs (- v ((d/weights avg) k))) 1e-12) [k v (d/weights avg)]))))))
+
+(deftest a-model-sharing-no-row-with-the-leader-goes-through-the-base
+  ;; :sig is live only in the first five periods, :early only after, and
+  ;; :early leads: :sig's log weight against :early is (sig vs base) +
+  ;; (base vs early), the base's prior shares equal
+  (let [g (m/rng 9)
+        periods (vec (for [t (range 30)]
+                       (vec (for [_ (range 40)]
+                              (let [e (m/normal! g) s (m/normal! g)
+                                    y (< (m/next-double! g) (m/expit (+ -1.0 (* 1.0 e) (* 0.5 s))))]
+                                {:x [1.0 (if (>= t 5) e 0.0) (if (< t 5) s 0.0) 0.0] :y y
+                                 :live (if (< t 5) #{:base :sig} #{:base :early})})))))
+        avg (reduce d/step (d/averaged (cs-models) {:forget 0.99 :common-support {:base :base :form :leader}}) periods)
+        w (d/weights avg)
+        rec (fn [j k] (let [[a _ :as pk] (#'d/pair-key j k) v (double (get-in avg [:cs-d pk] 0.0))] (if (= a j) v (- v))))]
+    (is (zero? (double (get-in avg [:cs-n (#'d/pair-key :early :sig)] 0.0))))
+    (let [want (leader-weights {:early 0.0 :base (rec :base :early) :noise (rec :base :early)
+                                :sig (+ (rec :sig :base) (rec :base :early))})]
+      (doseq [[k v] want] (is (< (Math/abs (- v (w k))) 1e-12) [k v w])))))
