@@ -1513,3 +1513,25 @@
     (let [want (leader-weights {:early 0.0 :base (rec :base :early) :noise (rec :base :early)
                                 :sig (+ (rec :sig :base) (rec :base :early))})]
       (doseq [[k v] want] (is (< (Math/abs (- v (w k))) 1e-12) [k v w])))))
+
+(deftest common-support-hands-over-the-lead-as-the-posterior-does
+  ;; bnm-57e: the floor bounds a pair's record, as the posterior's floor
+  ;; bounds a deficit, so a long-time leader whose signal dies is overtaken
+  ;; about as fast as under the posterior (28 periods against 3 before)
+  (let [g (m/rng 4)
+        periods (vec (for [t (range 120)]
+                       (vec (for [_ (range 40)]
+                              (let [e (m/normal! g) s (m/normal! g) late? (>= t 60)
+                                    y (< (m/next-double! g) (m/expit (+ -1.0 (if late? (* 1.2 s) (+ (* 1.2 e) (* 0.3 s))))))]
+                                {:x [1.0 e s 0.0] :y y :live #{:base :early :sig}})))))
+        run (fn [o] (map #(:sig (d/weights %)) (reductions d/step (d/averaged (cs-models) o) periods)))
+        first-over (fn [ws] (first (keep-indexed #(when (> %2 0.5) %1) (drop 60 ws))))
+        old (first-over (run {:forget 0.99}))
+        cs (first-over (run {:forget 0.99 :common-support {:base :base :form :leader}}))]
+    (is (<= cs (+ old 5)) [old cs])))
+
+(deftest a-pair-s-record-stays-within-the-floor-s-bound
+  (let [avg (reduce d/step (d/averaged (cs-models) {:forget 0.99 :common-support {:base :base :form :leader}})
+                    (cs-world 2 60 40 40 1.0 1.3))
+        b (Math/log (/ 4 1e-6))]
+    (doseq [[pk v] (:cs-d avg)] (is (<= (Math/abs (double v)) (+ b 1e-9)) [pk v]))))
