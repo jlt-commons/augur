@@ -1374,3 +1374,85 @@
     (testing "rows with no :issue-id keep identity grouping"
       (let [bare (vec (concat (map (partial issue avg nil) h) (map (partial issue later nil) t)))]
         (is (= (d/evidence avg tagged) (d/evidence avg bare)))))))
+
+;; --- :common-support (bnm-1hu, rule (b)): models compared only where both were live ---
+
+(defn- cs-world
+  "Periods of `n` rows, x = [1 e s z]: e an early signal live throughout
+  (coefficient `be`, 0.4 by default), s a signal live from period `late`
+  on (`bs`, 1.5), z noise live from `late` on; before `late` s and z read
+  0 and their models are not live."
+  ([seed periods n late] (cs-world seed periods n late 0.4 1.5))
+  ([seed periods n late be bs]
+  (let [g (m/rng seed)]
+    (vec (for [t (range periods)]
+           (vec (for [_ (range n)]
+                  (let [e (m/normal! g) s (m/normal! g) z (m/normal! g)
+                        on? (>= t late)
+                        y (< (m/next-double! g) (m/expit (+ -1.0 (* be e) (if on? (* bs s) 0.0))))]
+                    {:x [1.0 e (if on? s 0.0) (if on? z 0.0)] :y y
+                     :live (if on? #{:base :early :sig :noise} #{:base :early})}))))))))
+
+(defn- cs-models []
+  {:base (d/logistic {:mean [0.0 0.0 0.0 0.0] :var [1.0 0.0 0.0 0.0] :discount 1.0})
+   :early (d/logistic {:mean [0.0 0.0 0.0 0.0] :var [1.0 1.0 0.0 0.0] :discount 1.0})
+   :sig (d/logistic {:mean [0.0 0.0 0.0 0.0] :var [1.0 0.0 1.0 0.0] :discount 1.0})
+   :noise (d/logistic {:mean [0.0 0.0 0.0 0.0] :var [1.0 0.0 0.0 1.0] :discount 1.0})})
+
+(defn- run-avg [opts periods] (reduce d/step (d/averaged (cs-models) opts) periods))
+
+(deftest common-support-changes-nothing-when-every-model-is-live
+  (let [periods (mapv (fn [p] (mapv #(dissoc % :live) p)) (cs-world 1 30 40 0))
+        full (mapv (fn [p] (mapv #(assoc % :live #{:base :early :sig :noise}) p)) periods)
+        a (run-avg {:forget 0.99} periods)
+        b (run-avg {:forget 0.99 :common-support {:base :base :form :leader}} periods)
+        c (run-avg {:forget 0.99 :common-support {:base :base :form :leader}} full)]
+    (is (= (d/weights a) (d/weights b)) "rows without :live: byte-identical")
+    (is (= (d/weights a) (d/weights c)) "every model live on every row: byte-identical")))
+
+(deftest a-late-informative-model-gains-weight-under-common-support
+  ;; the early model builds a long lead on the base (and so on :sig, the
+  ;; base's twin while it has no input); from period 40 :sig reads a signal
+  ;; a little stronger than :early's. Five periods on, the posterior keeps
+  ;; it locked out; compared only where both were live, it leads
+  (let [periods (cs-world 2 45 40 40 1.0 1.3)
+        old (run-avg {:forget 0.99} periods)
+        cs (run-avg {:forget 0.99 :common-support {:base :base :form :leader}} periods)]
+    (is (> (:sig (d/weights cs)) 0.5) (d/weights cs))
+    (is (> (:sig (d/weights cs)) (* 2.0 (:sig (d/weights old)))) [(d/weights cs) (d/weights old)])))
+
+(deftest a-late-noise-model-gains-nothing
+  (let [cs (run-avg {:forget 0.99 :common-support {:base :base :form :leader}} (cs-world 3 60 40 40))]
+    (is (< (:noise (d/weights cs)) 0.05) (d/weights cs))))
+
+(deftest a-model-recovers-after-a-severe-early-loss
+  ;; :sig is live from the start, but its signal is reversed for ten
+  ;; periods: it loses heavily, then the signal turns right
+  (let [g (m/rng 4)
+        periods (vec (for [t (range 70)]
+                       (vec (for [_ (range 40)]
+                              (let [s (m/normal! g) b (if (< t 10) -1.5 1.5)
+                                    y (< (m/next-double! g) (m/expit (+ -1.0 (* b s))))]
+                                {:x [1.0 0.0 s 0.0] :y y :live (if (< t 5) #{:base :sig} #{:base :early :sig})})))))
+        cs (reduce (fn [avg p] (d/step avg p)) (d/averaged (cs-models) {:forget 0.99 :common-support {:base :base :form :leader}}) periods)
+        w (d/weights cs)]
+    (is (every? #(>= % (/ 1e-6 4 2)) (vals w)) "no weight below the floor")
+    (is (> (:sig w) 0.5) w)))
+
+(deftest a-pair-with-no-shared-rows-contributes-nothing
+  (let [mk (fn [live] (vec (for [_ (range 20)] {:x [1.0 0.0 0.0 0.0] :y false :live live})))
+        periods (into (vec (repeat 5 (mk #{:base :early}))) (repeat 5 (mk #{:base :sig})))
+        cs (run-avg {:forget 0.99 :common-support {:base :base :form :leader}} periods)]
+    (is (zero? (double (get-in cs [:cs-n [:early :sig]] 0.0))) (:cs-n cs))
+    (is (pos? (double (get-in cs [:cs-n [:base :early]]))))
+    (is (pos? (double (get-in cs [:cs-n [:base :sig]]))))))
+
+(deftest a-model-never-live-keeps-its-prior-share-against-the-base
+  ;; rows where no model gains on the base, so no weight sits at the floor
+  (let [g (m/rng 5)
+        periods (vec (for [_ (range 30)] (vec (for [_ (range 40)] {:x [1.0 0.0 0.0 0.0] :y (< (m/next-double! g) 0.27)
+                                                                    :live #{:base :early :sig}}))))
+        cs (run-avg {:forget 0.99 :common-support {:base :base :form :leader} :prior {:noise 0.4 :base 0.2 :early 0.2 :sig 0.2}} periods)
+        w (d/weights cs)]
+    (is (false? (:cs-all-live cs)))
+    (is (< (Math/abs (- (/ (:noise w) (:base w)) 2.0)) 1e-5) w)))

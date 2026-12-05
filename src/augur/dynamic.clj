@@ -735,9 +735,28 @@
   forgetting flattens the weights toward them (w^forget prior^(1 -
   forget)) rather than toward equal weights: where the models fit alike
   the weights stay at the prior, and evidence moves them off it as
-  before."
-  [models {:keys [forget weighting prior evidence-at]}]
+  before.
+
+  :common-support {:base k} (bnm-1hu, rule (b)) compares two models only
+  on the rows where both were live: a row's :live, a set of model names,
+  says which had input when it was issued (every model, when absent).
+  For each pair the forgetting-discounted sum of their log-score
+  differences, D, and of their rows, N, count only rows where both were
+  live; a pair with none contributes nothing. The scores s minimize the
+  sum over pairs of N (s_j - s_k - D)^2 with s fixed at 0 for the base k,
+  a model always live, so the comparisons stay connected; a model never
+  live has s 0, its weight against the base's its prior's. The weights
+  are prior x exp(s), normalized in log space, with the 1e-6 share spread
+  evenly as before. While every model has been live on every row so far,
+  the weights are the posterior's exactly. With the posterior weights
+  only (no :weighting, or :temper)."
+  [models {:keys [forget weighting prior evidence-at common-support]}]
   (need :averaged {:forget forget})
+  (when common-support
+    (when-not (contains? models (:base common-support))
+      (throw (ex-info "augur.dynamic/averaged: :common-support needs :base, one of the models" {:common-support common-support})))
+    (when (and weighting (not= :temper (:rule weighting)))
+      (throw (ex-info "augur.dynamic/averaged: :common-support goes with the posterior weights (no :weighting, or :temper)" {:weighting weighting}))))
   (when-not (contains? #{nil :learn :issue :sequential :issue-joint} evidence-at)
     (throw (ex-info "augur.dynamic/averaged: :evidence-at must be :learn, :issue, :sequential or :issue-joint" {:evidence-at evidence-at})))
   (check-prior models prior)
@@ -750,6 +769,7 @@
       (= :issue evidence-at) (assoc :evidence-at :issue)
       (= :sequential evidence-at) (assoc :evidence-at :sequential)
       (= :issue-joint evidence-at) (assoc :evidence-at :issue-joint)
+      common-support (assoc :cs (cond-> {:base (:base common-support)} (:form common-support) (assoc :form (:form common-support))) :cs-d {} :cs-n {} :cs-all-live true)
       (seq prior) (as-> avg (let [named (reduce + 0.0 (map double (vals prior)))
                                   others (- (count models) (count prior))
                                   ;; the models not named share the rest; a prior naming
@@ -1304,7 +1324,86 @@
              :models (step-members models all)))
     (step-posterior avg p)))
 
-(defn- step-posterior [{:keys [models w forget] :as avg} {:keys [all scored learned]}]
+(declare step-posterior*)
+
+(defn- pair-key [j k] (if (neg? (compare (str j) (str k))) [j k] [k j]))
+
+(defn- cs-scores
+  "The common-support scores: s minimizing the sum over pairs of
+  N (s_j - s_k - D_jk)^2, s of `base` 0; a model without an observation 0."
+  [ks base dm nm]
+  (let [free (vec (remove #{base} ks))
+        ix (zipmap free (range))
+        n (count free)
+        A (vec (repeat n (vec (repeat n 0.0))))
+        b (vec (repeat n 0.0))
+        [A b] (reduce (fn [[A b] [[j k] nn]]
+                        (let [nn (double nn) d (double (get dm [j k] 0.0))
+                              ij (ix j) ik (ix k)]
+                          ;; the pair's term N (s_j - s_k - d)^2, d = D_jk
+                          [(cond-> A
+                             ij (update-in [ij ij] + nn)
+                             ik (update-in [ik ik] + nn)
+                             (and ij ik) (-> (update-in [ij ik] - nn) (update-in [ik ij] - nn)))
+                           (cond-> b
+                             ij (update ij + (* nn d))
+                             ik (update ik - (* nn d)))]))
+                      [A b] (filter #(pos? (double (val %))) nm))
+        ;; a model with no observation: its row is empty, its score 0; and a
+        ;; 1e-12 ridge toward the base, so a block cut off from it stays solvable
+        A (vec (map-indexed (fn [i row] (if (zero? (double (nth row i))) (assoc row i 1.0) (update row i + 1e-12))) A))
+        s (if (pos? n) (vec (m/solve-spd (double-array (apply concat A)) (double-array b) n)) [])]
+    (assoc (zipmap free (map double s)) base 0.0)))
+
+(defn- cs-leader-scores
+  "Prototype: each model's score against the leader, the model with the
+  largest discounted record against the base, on the rows both were live
+  (through the base when they share none)."
+  [ks base dm nm]
+  (let [d (fn [j k] (if (= j k) 0.0 (let [[a b :as pk] (pair-key j k) v (double (get dm pk 0.0))] (if (= a j) v (- v)))))
+        n (fn [j k] (if (= j k) 1.0 (double (get nm (pair-key j k) 0.0))))
+        vs-base (into {} (for [k ks] [k (d k base)]))
+        lead (apply max-key vs-base ks)]
+    (into {} (for [k ks] [k (if (pos? (n k lead)) (d k lead) (+ (vs-base k) (d base lead)))]))))
+
+(defn- step-posterior [{:keys [models forget cs] :as avg} {:keys [scored] :as p}]
+  (if-not cs
+    (step-posterior* avg p)
+    (let [ks (vec (keys models))
+          all-ks (set ks)
+          live-of (fn [r] (or (:live r) all-ks))
+          power (if (= :temper (:rule (:weighting avg))) (:power (:weighting avg)) 1.0)
+          ;; each set of live models' rows, scored together
+          groups (group-by live-of scored)
+          dm (update-vals (:cs-d avg) #(* forget (double %)))
+          nm (update-vals (:cs-n avg) #(* forget (double %)))
+          [dm nm] (reduce (fn [[dm nm] [live rs]]
+                            (let [ll (update-vals (evidence avg rs) #(* power (double %)))
+                                  wsum (reduce + 0.0 (map #(double (or (:w %) 1.0)) rs))
+                                  lv (vec (filter live ks))]
+                              (reduce (fn [[dm nm] [j k]]
+                                        (let [[a b :as pk] (pair-key j k)]
+                                          [(update dm pk (fnil + 0.0) (- (double (ll a)) (double (ll b))))
+                                           (update nm pk (fnil + 0.0) wsum)]))
+                                      [dm nm]
+                                      (for [i (range (count lv)) j (range (inc i) (count lv))] [(lv i) (lv j)]))))
+                          [dm nm] groups)
+          all-live (and (:cs-all-live avg) (every? #(= all-ks (live-of %)) scored))
+          out (step-posterior* avg p)
+          out (assoc out :cs-d dm :cs-n nm :cs-all-live all-live)]
+      (if all-live
+        out
+        (let [s (if (= :leader (:form cs)) (cs-leader-scores ks (:base cs) dm nm) (cs-scores ks (:base cs) dm nm))
+              prior (or (:prior avg) (zipmap ks (repeat (/ 1.0 (count ks)))))
+              lw (into {} (for [k ks] [k (+ (Math/log (double (prior k))) (double (s k)))]))
+              top (apply max (vals lw))
+              e (update-vals lw #(Math/exp (- % top)))
+              z (reduce + (vals e))
+              eps 1e-6
+              n (count ks)]
+          (assoc out :w (update-vals e #(+ (* (- 1.0 eps) (/ % z)) (/ eps n)))))))))
+
+(defn- step-posterior* [{:keys [models w forget] :as avg} {:keys [all scored learned]}]
   (let [prior (flattened w forget (:prior avg))
         ;; each model's evidence from the scored rows: how likely it made the
         ;; period's outcomes; a linear model's is exact and sequential, each
