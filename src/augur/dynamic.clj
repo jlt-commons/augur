@@ -747,8 +747,10 @@
   model's log weight is its log prior plus its D against the leader, or,
   when the two share no row, its D against the base plus the base's
   against the leader; a model never live thus keeps its prior's ratio to
-  the base. Normalized in log space, with the 1e-6 share spread evenly as
-  before. While every model has been live on every row so far, the
+  the base. Each pair's record is kept within log(n / 1e-6) each period,
+  the bound the posterior's floor puts on a deficit under equal priors, so
+  a model behind by it recovers as under the posterior (bnm-57e).
+  Normalized in log space, with the 1e-6 share spread evenly as before. While every model has been live on every row so far, the
   weights are the posterior's exactly. With the posterior weights
   only (no :weighting, or :temper)."
   [models {:keys [forget weighting prior evidence-at common-support]}]
@@ -1365,6 +1367,10 @@
                                       [dm nm]
                                       (for [i (range (count lv)) j (range (inc i) (count lv))] [(lv i) (lv j)]))))
                           [dm nm] groups)
+          ;; bnm-57e: the floor bounds each pair's record, as the posterior's
+          ;; per-period floor bounds a deficit (equal priors): log(n / 1e-6)
+          bound (Math/log (/ (count ks) 1e-6))
+          dm (update-vals dm #(max (- bound) (min bound (double %))))
           all-live (and (:cs-all-live avg) (every? #(= all-ks (live-of %)) scored))
           out (step-posterior* avg p)
           out (assoc out :cs-d dm :cs-n nm :cs-all-live all-live)]
