@@ -16,8 +16,8 @@ out as its own library.
 ```clojure
 ;; deps.edn
 {:deps {io.github.jlt-commons/augur {:git/url "https://github.com/jlt-commons/augur"
-                                     :git/tag "v0.29.1"
-                                     :git/sha "90ab182c4191ecdaf18045bd0ab81523b581c1f9"}}}
+                                     :git/tag "v0.30.0"
+                                     :git/sha "3a9eb99f6bd25b0c98b6e337fec43ffbd6eb0b64"}}}
 ```
 
 ```clojure
