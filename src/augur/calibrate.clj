@@ -20,7 +20,9 @@
                batch whose new keys would take it past that is refused
     :prior     what a bin is shrunk toward (calibrate): :raw, the default,
                or :neighbour; and :populated, the forecasts a bin needs to
-               lend its calibration under :neighbour (default :shrink)")
+               lend its calibration under :neighbour (default :shrink)
+    :bin-prior the raw probability each bin stands for (calibrate): :query,
+               the default, or :center, which is monotone at the edges")
 
 (def defaults
   "The values bayesian-news-model uses: for reference, not applied."
@@ -98,11 +100,17 @@
   bin that has seen at least :populated forecasts (default :shrink) came
   true against its own, for a bin that has seen fewer: a raw probability
   the key rarely gives then borrows the calibration of those it often
-  gives, not the raw value's. With no such bin it is the raw probability."
-  [cal k p {:keys [edges shrink prior populated] :or {prior :raw}}]
+  gives, not the raw value's. With no such bin it is the raw probability.
+
+  The raw probability a bin stands for is :bin-prior. :query, the default,
+  takes `p` itself for p's bin and the centre for the others, so the map
+  moves with the query and can fall at a bin's edge. :center takes every
+  bin's centre, p's too: one map for every query, nondecreasing over the
+  whole range, constant within a bin."
+  [cal k p {:keys [edges shrink prior populated bin-prior] :or {prior :raw bin-prior :query}}]
   (if-let [{:keys [pos n]} (get cal k)]
     (let [b (bin-of edges p)
-          raw (fn [i] (if (= i b) p (bin-center edges i)))
+          raw (fn [i] (if (and (= i b) (not= bin-prior :center)) p (bin-center edges i)))
           ratios (when (= prior :neighbour) (neighbour-ratios edges pos n (or populated shrink)))
           thin? (fn [i] (< (nth n i) (or populated shrink)))
           target (fn [i] (if (and ratios (thin? i)) (min 1.0 (* (raw i) (nth ratios i))) (raw i)))

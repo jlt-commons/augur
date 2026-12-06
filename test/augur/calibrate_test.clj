@@ -174,3 +174,43 @@
         (is (= (cal/calibrate thin :k 0.45 cal/defaults) (cal/calibrate thin :k 0.45 nb)))))
     (testing "an unseen key passes through"
       (is (= 0.45 (cal/calibrate overconfident :other 0.45 nb))))))
+
+(defn- random-table
+  "A key's table of `bins` bins with random counts, some bins empty or thin."
+  [^java.util.Random rng bins]
+  (let [n (vec (for [_ (range bins)] (case (.nextInt rng 3) 0 0.0 1 (* 5.0 (.nextDouble rng)) (* 300.0 (.nextDouble rng)))))]
+    {:k {:n n :pos (mapv #(* % (.nextDouble rng)) n)}}))
+
+(deftest the-centre-bin-prior-is-monotone-at-every-edge
+  (let [edges (:edges cal/defaults)
+        modes (for [prior [:raw :neighbour]] (assoc cal/defaults :prior prior :bin-prior :center))]
+    (testing "the reported regression: 0.10 calibrated above 0.11 on the query's own prior"
+      (is (> (cal/calibrate overconfident :k 0.10 cal/defaults) (cal/calibrate overconfident :k 0.11 cal/defaults))
+          "legacy behaviour, kept by default")
+      (is (<= (cal/calibrate overconfident :k 0.10 (assoc cal/defaults :bin-prior :center))
+              (cal/calibrate overconfident :k 0.11 (assoc cal/defaults :bin-prior :center)))))
+    (testing "every edge and the point just above it, on random tables and both priors"
+      (let [rng (java.util.Random. 42)]
+        (dotimes [_ 200]
+          (let [t (random-table rng (count edges))]
+            (doseq [o modes
+                    e (butlast edges)]
+              (is (<= (cal/calibrate t :k e o) (+ 1e-12 (cal/calibrate t :k (+ e 1e-9) o)))
+                  (str "edge " e " " (:prior o))))))))
+    (testing "across the whole range"
+      (let [rng (java.util.Random. 7)
+            ps (map #(/ % 1000.0) (range 1 1000))]
+        (dotimes [_ 50]
+          (let [t (random-table rng (count edges))]
+            (doseq [o modes]
+              (let [qs (map #(cal/calibrate t :k % o) ps)]
+                (is (every? (fn [[a b]] (<= a (+ b 1e-12))) (partition 2 1 qs)))))))))))
+
+(deftest the-legacy-bin-prior-is-the-default
+  (let [rng (java.util.Random. 3)]
+    (dotimes [_ 50]
+      (let [t (random-table rng 14)]
+        (doseq [prior [:raw :neighbour]
+                p [0.01 0.1 0.11 0.33 0.5 0.77 0.99]]
+          (is (= (cal/calibrate t :k p (assoc cal/defaults :prior prior))
+                 (cal/calibrate t :k p (assoc cal/defaults :prior prior :bin-prior :query)))))))))
