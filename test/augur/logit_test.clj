@@ -141,3 +141,53 @@
     (is (= step (:prior (logit/fit-evidence rows 4 {:prior 10.0 :rounds 1})))
         "fit-evidence's first round is a fit then this step")
     (is (< 0.0 step 1e6))))
+
+;; --- :intercept false and :prior-mean (bnm-z62, the food shadow's F1) ---
+
+(defn- level-world
+  "Rows whose outcome has a strong constant level (log odds +1.5) and two
+  inputs that are noise."
+  [seed n]
+  (let [g (m/rng seed)]
+    (vec (for [_ (range n)]
+           (let [a (m/normal! g) b (m/normal! g)]
+             {:x [a b] :y (< (m/next-double! g) (m/expit 1.5)) :w 1.0})))))
+
+(deftest without-an-intercept-there-are-only-the-inputs-coefficients
+  (let [beta (logit/fit (level-world 1 400) 2 {:prior 16.0 :intercept false :raw #{0 1}})]
+    (is (= 2 (alength ^doubles beta)))))
+
+(deftest without-an-intercept-a-level-is-not-absorbed
+  ;; inputs that read 0 everywhere carry nothing, so the coefficients stay
+  ;; at the prior means however strong the level is
+  (let [rows (mapv #(assoc % :x [0.0 0.0]) (level-world 2 400))
+        beta (logit/fit rows 2 {:prior 16.0 :intercept false :raw #{0 1} :prior-mean [0.10 0.15]})]
+    (is (< (Math/abs (- (aget ^doubles beta 0) 0.10)) 1e-12) (vec beta))
+    (is (< (Math/abs (- (aget ^doubles beta 1) 0.15)) 1e-12) (vec beta))))
+
+(deftest with-no-rows-the-coefficients-are-the-prior-means
+  (let [beta (logit/fit [] 2 {:prior 16.0 :intercept false :raw #{0 1} :prior-mean [0.10 0.15]})]
+    (is (= [0.10 0.15] (mapv #(/ (Math/round (* 1e12 (double %))) 1e12) beta)) (vec beta))))
+
+(deftest duplicated-rows-at-half-weight-fit-the-same
+  (let [rows (level-world 3 300)
+        twice (vec (mapcat (fn [r] [(assoc r :w 0.5) (assoc r :w 0.5)]) rows))
+        o {:prior 16.0 :intercept false :raw #{0 1} :prior-mean [0.10 0.15]}
+        a (logit/fit rows 2 o) b (logit/fit twice 2 o)]
+    (dotimes [j 2] (is (< (Math/abs (- (aget ^doubles a j) (aget ^doubles b j))) 1e-9) [(vec a) (vec b)]))))
+
+(deftest without-an-intercept-a-signal-is-learned-through-the-origin
+  ;; y's log odds are 0.8 a with no level: the fit recovers the slope, with
+  ;; a weak prior
+  (let [g (m/rng 4)
+        rows (vec (for [_ (range 4000)]
+                    (let [a (m/normal! g)] {:x [a] :y (< (m/next-double! g) (m/expit (* 0.8 a))) :w 1.0})))
+        beta (logit/fit rows 1 {:prior 0.01 :intercept false})]
+    (is (< (Math/abs (- (aget ^doubles beta 0) 0.8)) 0.1) (vec beta))))
+
+(deftest the-prior-mean-pulls-an-intercept-model-s-slopes-too
+  ;; with an intercept, :prior-mean sets the slopes' prior means (index 0,
+  ;; the intercept, stays free)
+  (let [rows (mapv #(assoc % :x [1.0 0.0]) (level-world 5 50))
+        beta (logit/fit rows 2 {:prior 16.0 :prior-mean [0.0 0.3]})]
+    (is (< (Math/abs (- (aget ^doubles beta 1) 0.3)) 1e-9) (vec beta))))

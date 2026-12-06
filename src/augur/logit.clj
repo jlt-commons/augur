@@ -1,7 +1,8 @@
 (ns augur.logit
   "Weighted Bayesian logistic regression: Gaussian priors centred on zero
-  (ridge) on standardized inputs, or a horseshoe-like reweighting of them,
-  fit by damped Newton steps. Rows are {:x :y :w :o}: x the inputs (x[0]
+  (ridge) or on given means on standardized inputs, or a horseshoe-like
+  reweighting of them, fit by damped Newton steps, with a free intercept or
+  none. Rows are {:x :y :w :o}: x the inputs (x[0]
   the intercept's 1) as a double array or a vector, y a boolean, w a
   weight, and o an optional offset, a fixed part of the log odds (another
   model's contribution, say; 0 when absent).
@@ -44,10 +45,17 @@
   indices whose prior precision is on the input's own scale instead, as for
   an indicator: standardized, a pattern on in a handful of rows has a tiny
   spread, so a weak prior, and those rows alone set its coefficient; on its
-  own scale the prior holds it near zero until outcomes accumulate."
-  ^doubles [rows ^long k {:keys [prior start iterations penalties raw] :or {iterations 25}}]
+  own scale the prior holds it near zero until outcomes accumulate.
+  :intercept false fits without one: x has no constant, every coefficient
+  has the prior, and the inputs are scaled but not centred, so a level in
+  the outcomes cannot be absorbed (bnm-z62). :prior-mean, one value per
+  coefficient on the inputs' own scale (the intercept's ignored), centres
+  the Gaussian priors there instead of at 0."
+  ^doubles [rows ^long k {:keys [prior start iterations penalties raw intercept prior-mean] :or {iterations 25 intercept true}}]
   (when-not prior (throw (ex-info "augur.logit/fit needs :prior" {})))
   (let [start (some-> start ->array)
+        ;; the first coefficient with a prior: 1 past an intercept, else 0
+        s0 (if intercept 1 0)
         rows (vec rows)
         n (count rows)
         prior (double prior)
@@ -67,7 +75,7 @@
         _ (dotimes [r n]
             (let [w (aget ws r) o (* r k)]
               (dotimes [j k] (aset mean j (+ (aget mean j) (* w (aget z (+ o j))))))))
-        _ (dotimes [j k] (aset mean j (/ (aget mean j) wsum)))
+        _ (dotimes [j k] (aset mean j (if intercept (/ (aget mean j) wsum) 0.0)))
         _ (let [^doubles v (double-array k)]
             (dotimes [r n]
               (let [w (aget ws r) o (* r k)]
@@ -75,24 +83,29 @@
             (dotimes [j k]
               (let [s (Math/sqrt (/ (aget v j) wsum))]
                 (aset sd j (if (> s 1e-9) s 1.0)))))
-        _ (do (aset mean 0 0.0) (aset sd 0 1.0))
+        _ (when intercept (aset mean 0 0.0) (aset sd 0 1.0))
         _ (dotimes [r n]
             (let [o (* r k)]
-              (aset z o 1.0)
-              (loop [j 1] (when (< j k) (aset z (+ o j) (/ (- (aget z (+ o j)) (aget mean j)) (aget sd j))) (recur (inc j))))))
+              (when intercept (aset z o 1.0))
+              (loop [j s0] (when (< j k) (aset z (+ o j) (/ (- (aget z (+ o j)) (aget mean j)) (aget sd j))) (recur (inc j))))))
         ;; the start, on the standardized scale
         ^doubles b (double-array k)
         _ (when start
             (let [^doubles st start]
-              (aset b 0 (+ (aget st 0) (loop [j 1 acc 0.0] (if (< j k) (recur (inc j) (+ acc (* (aget st j) (aget mean j)))) acc))))
-              (loop [j 1] (when (< j k) (aset b j (* (aget st j) (aget sd j))) (recur (inc j))))))
+              (when intercept
+                (aset b 0 (+ (aget st 0) (loop [j 1 acc 0.0] (if (< j k) (recur (inc j) (+ acc (* (aget st j) (aget mean j)))) acc)))))
+              (loop [j s0] (when (< j k) (aset b j (* (aget st j) (aget sd j))) (recur (inc j))))))
         ;; :penalties scales each coefficient's precision (on the
         ;; standardized scale); the intercept stays nearly free
         ^doubles pen (double-array (if penalties (map #(* prior (double %)) penalties) (repeat k prior)))
         ;; b = beta * sd, so a precision P on beta is P / sd^2 on b
-        _ (doseq [j raw :when (< 0 (long j) k)]
+        _ (doseq [j raw :when (<= s0 (long j) (dec k))]
             (aset pen (long j) (/ (aget pen (long j)) (let [s (aget sd (long j))] (* s s)))))
-        _ (aset pen 0 1e-4)
+        _ (when intercept (aset pen 0 1e-4))
+        ;; the prior means, on the standardized scale (b = beta * sd)
+        ^doubles mb (double-array k)
+        _ (when prior-mean
+            (loop [j s0] (when (< j k) (aset mb j (* (double (nth prior-mean j)) (aget sd j))) (recur (inc j)))))
         eta (fn ^double [^doubles bb ^long r]
               (let [o (* r k)]
                 (loop [i 0 acc (aget os r)] (if (< i k) (recur (inc i) (+ acc (* (aget bb i) (aget z (+ o i))))) acc))))
@@ -102,7 +115,7 @@
                            (let [e (eta bb r)]
                              (recur (inc r) (+ acc (* (aget ws r) (- (* (aget ys r) e) (softplus e))))))
                            acc))
-                       (* 0.5 (loop [j 0 acc 0.0] (if (< j k) (recur (inc j) (+ acc (* (aget pen j) (aget bb j) (aget bb j)))) acc)))))]
+                       (* 0.5 (loop [j 0 acc 0.0] (if (< j k) (recur (inc j) (+ acc (let [d (- (aget bb j) (aget mb j))] (* (aget pen j) d d)))) acc)))))]
     (loop [it 0 obj (objective b)]
       (when (< it iterations)
         (let [^doubles h (double-array (* k k))
@@ -124,7 +137,7 @@
                       (recur (inc j))))))))
           (dotimes [i k]
             (loop [j (inc i)] (when (< j k) (aset h (+ (* j k) i) (aget h (+ (* i k) j))) (recur (inc j))))
-            (aset g i (- (aget g i) (* (aget pen i) (aget b i))))
+            (aset g i (- (aget g i) (* (aget pen i) (- (aget b i) (aget mb i)))))
             (aset h (+ (* i k) i) (+ (aget h (+ (* i k) i)) (aget pen i))))
           (let [^doubles step (m/solve-spd h g k)
                 ;; halve the step until the objective improves
@@ -142,8 +155,9 @@
               (recur (inc it) (Math/max obj nobj)))))))
     ;; back to the inputs' own scale
     (let [^doubles beta (double-array k)]
-      (loop [j 1] (when (< j k) (aset beta j (/ (aget b j) (aget sd j))) (recur (inc j))))
-      (aset beta 0 (- (aget b 0) (loop [j 1 acc 0.0] (if (< j k) (recur (inc j) (+ acc (* (aget beta j) (aget mean j)))) acc))))
+      (loop [j s0] (when (< j k) (aset beta j (/ (aget b j) (aget sd j))) (recur (inc j))))
+      (when intercept
+        (aset beta 0 (- (aget b 0) (loop [j 1 acc 0.0] (if (< j k) (recur (inc j) (+ acc (* (aget beta j) (aget mean j)))) acc)))))
       beta)))
 
 (defn fit-shrunk
