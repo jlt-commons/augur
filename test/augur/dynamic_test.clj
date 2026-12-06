@@ -1498,7 +1498,7 @@
 (deftest a-model-sharing-no-row-with-the-leader-goes-through-the-base
   ;; :sig is live only in the first five periods, :early only after, and
   ;; :early leads: :sig's log weight against :early is (sig vs base) +
-  ;; (base vs early), the base's prior shares equal
+  ;; (base vs early) on the raw records, clamped; the priors equal
   (let [g (m/rng 9)
         periods (vec (for [t (range 30)]
                        (vec (for [_ (range 40)]
@@ -1508,10 +1508,13 @@
                                  :live (if (< t 5) #{:base :sig} #{:base :early})})))))
         avg (reduce d/step (d/averaged (cs-models) {:forget 0.99 :common-support {:base :base :form :leader}}) periods)
         w (d/weights avg)
-        rec (fn [j k] (let [[a _ :as pk] (#'d/pair-key j k) v (double (get-in avg [:cs-d pk] 0.0))] (if (= a j) v (- v))))]
+        rec (fn [m j k] (let [[a _ :as pk] (#'d/pair-key j k) v (double (get-in avg [m pk] 0.0))] (if (= a j) v (- v))))
+        b (Math/log (/ 4 1e-6))
+        clamp #(max (- b) (min b %))]
     (is (zero? (double (get-in avg [:cs-n (#'d/pair-key :early :sig)] 0.0))))
-    (let [want (leader-weights {:early 0.0 :base (rec :base :early) :noise (rec :base :early)
-                                :sig (+ (rec :sig :base) (rec :base :early))})]
+    ;; through the base: the raw records' sum, clamped (bnm-57e)
+    (let [want (leader-weights {:early 0.0 :base (rec :cs-d :base :early) :noise (clamp (rec :cs-r :base :early))
+                                :sig (clamp (+ (rec :cs-r :sig :base) (rec :cs-r :base :early)))})]
       (doseq [[k v] want] (is (< (Math/abs (- v (w k))) 1e-12) [k v w])))))
 
 (deftest common-support-hands-over-the-lead-as-the-posterior-does
@@ -1535,3 +1538,53 @@
                     (cs-world 2 60 40 40 1.0 1.3))
         b (Math/log (/ 4 1e-6))]
     (doseq [[pk v] (:cs-d avg)] (is (<= (Math/abs (double v)) (+ b 1e-9)) [pk v]))))
+
+(defn- three-good-models []
+  ;; insertion order puts the weakest good model last, where a tie at the
+  ;; clamp would fall
+  (array-map
+   :base (d/logistic {:mean [0.0 0.0 0.0 0.0] :var [1.0 0.0 0.0 0.0] :discount 1.0})
+   :best (d/logistic {:mean [0.0 0.0 0.0 0.0] :var [1.0 1.0 1.0 0.0] :discount 1.0})
+   :mid (d/logistic {:mean [0.0 0.0 0.0 0.0] :var [1.0 1.0 0.0 0.0] :discount 1.0})
+   :weak (d/logistic {:mean [0.0 0.0 0.0 0.0] :var [1.0 0.0 1.0 0.0] :discount 1.0})
+   :noise (d/logistic {:mean [0.0 0.0 0.0 0.0] :var [1.0 0.0 0.0 1.0] :discount 1.0})))
+
+(deftest the-leader-is-unbeaten-when-the-base-sits-at-the-floor
+  ;; bnm-57e: three models far above the base; every record against the
+  ;; base saturates at the clamp, so the leader must come from the records
+  ;; between the models (:noise is never live, forcing common support)
+  (let [g (m/rng 11)
+        periods (vec (for [_ (range 40)]
+                       (vec (for [_ (range 40)]
+                              (let [a (m/normal! g) b (m/normal! g)
+                                    y (< (m/next-double! g) (m/expit (+ -1.0 (* 2.0 a) (* 1.0 b))))]
+                                {:x [1.0 a b 0.0] :y y :live #{:base :best :mid :weak}})))))
+        run (fn [o] (d/weights (reduce d/step (d/averaged (three-good-models) o) periods)))
+        old (run {:forget 0.99})
+        cs (run {:forget 0.99 :common-support {:base :base :form :leader}})]
+    (is (> (:best old) 0.9) old)
+    (is (> (:best cs) 0.9) cs)))
+
+(deftest a-path-through-the-base-uses-the-raw-records
+  ;; :sig is live only in the first ten periods, :early only after; both
+  ;; end far above the base, :early much further. Two clamped records sum
+  ;; to about 0; the raw ones keep :early ahead
+  (let [g (m/rng 12)
+        periods (vec (for [t (range 60)]
+                       (vec (for [_ (range 40)]
+                              (let [e (m/normal! g) s (m/normal! g) early? (>= t 10)
+                                    y (< (m/next-double! g) (m/expit (+ -1.0 (if early? (* 2.5 e) (* 1.5 s)))))]
+                                {:x [1.0 (if early? e 0.0) (if early? 0.0 s) 0.0] :y y
+                                 :live (if early? #{:base :early} #{:base :sig})})))))
+        avg (reduce d/step (d/averaged (cs-models) {:forget 0.99 :common-support {:base :base :form :leader}}) periods)
+        w (d/weights avg)
+        b (Math/log (/ 4 1e-6))
+        raw (fn [j k] (let [[a _ :as pk] (#'d/pair-key j k) v (double (get-in avg [:cs-r pk] 0.0))] (if (= a j) v (- v))))]
+    (is (> (raw :sig :base) b) "the world saturates :sig against the base")
+    (is (> (raw :early :base) (+ (raw :sig :base) b)) "and :early much further")
+    (is (> (:early w) 0.9) w)
+    (is (< (:sig w) 1e-4) "clamped, the two records would leave :sig near e^-6")
+    (let [want (leader-weights {:early 0.0 :base (max (- b) (raw :base :early))
+                                :noise (max (- b) (raw :base :early))
+                                :sig (max (- b) (min b (+ (raw :sig :base) (raw :base :early))))})]
+      (doseq [[k v] want] (is (< (Math/abs (- v (w k))) 1e-12) [k v w])))))

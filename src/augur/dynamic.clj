@@ -742,15 +742,17 @@
   of model names, says which had input when it was issued (every model,
   when absent). For each pair the forgetting-discounted sum of their
   log-score differences, D, and of their rows, N, count only rows where
-  both were live; a pair with none contributes nothing. The leader is the
-  model with the largest D against the base k (a model always live). A
-  model's log weight is its log prior plus its D against the leader, or,
-  when the two share no row, its D against the base plus the base's
-  against the leader; a model never live thus keeps its prior's ratio to
-  the base. Each pair's record is kept within log(n / 1e-6) each period,
-  the bound the posterior's floor puts on a deficit under equal priors, so
-  a model behind by it recovers as under the posterior (bnm-57e).
-  Normalized in log space, with the 1e-6 share spread evenly as before. While every model has been live on every row so far, the
+  both were live; a pair with none contributes nothing. Each pair's record
+  is kept within B = log(n / 1e-6) each period, the bound the posterior's
+  floor puts on a deficit under equal priors, so a model behind by it
+  recovers as under the posterior (bnm-57e). Two models compare on that
+  record or, sharing no row, through the base k (a model always live): the
+  sum of their unclamped records against it, clamped to B. The leader is
+  the unbeaten model, whose worst comparison is best. A model's log weight
+  is its log prior plus its comparison with the leader; a model never live
+  thus keeps its prior's ratio to the base, within B. Normalized in log
+  space, with the 1e-6 share spread evenly as before. While every model
+  has been live on every row so far, the
   weights are the posterior's exactly. With the posterior weights
   only (no :weighting, or :temper)."
   [models {:keys [forget weighting prior evidence-at common-support]}]
@@ -774,7 +776,7 @@
       (= :issue evidence-at) (assoc :evidence-at :issue)
       (= :sequential evidence-at) (assoc :evidence-at :sequential)
       (= :issue-joint evidence-at) (assoc :evidence-at :issue-joint)
-      common-support (assoc :cs {:base (:base common-support) :form :leader} :cs-d {} :cs-n {} :cs-all-live true)
+      common-support (assoc :cs {:base (:base common-support) :form :leader} :cs-d {} :cs-r {} :cs-n {} :cs-all-live true)
       (seq prior) (as-> avg (let [named (reduce + 0.0 (map double (vals prior)))
                                   others (- (count models) (count prior))
                                   ;; the models not named share the rest; a prior naming
@@ -1334,16 +1336,21 @@
 (defn- pair-key [j k] (if (neg? (compare (str j) (str k))) [j k] [k j]))
 
 (defn- cs-leader-scores
-  "Each model's record against the leader, the model with the largest
-  discounted record against the base: its discounted log-score difference
-  over the rows both were live, or, sharing none, its record against the
-  base plus the base's against the leader. The leader's is 0."
-  [ks base dm nm]
-  (let [d (fn [j k] (if (= j k) 0.0 (let [[a b :as pk] (pair-key j k) v (double (get dm pk 0.0))] (if (= a j) v (- v)))))
+  "Each model's record against the leader. Two models compare on their
+  clamped discounted record over the rows both were live, or, sharing none,
+  through the base: the raw records' sum, clamped to the bound. The leader
+  is the unbeaten model, the one whose worst comparison is best (bnm-57e:
+  a leader chosen by its record against the base ties at the clamp when the
+  base sits at the floor). The leader's score is 0."
+  [ks base dm dr nm bound]
+  (let [rec (fn [m j k] (if (= j k) 0.0 (let [[a _ :as pk] (pair-key j k) v (double (get m pk 0.0))] (if (= a j) v (- v)))))
         n (fn [j k] (if (= j k) 1.0 (double (get nm (pair-key j k) 0.0))))
-        vs-base (into {} (for [k ks] [k (d k base)]))
-        lead (apply max-key vs-base ks)]
-    (into {} (for [k ks] [k (if (pos? (n k lead)) (d k lead) (+ (vs-base k) (d base lead)))]))))
+        cmp (fn [j k] (if (pos? (n j k))
+                        (rec dm j k)
+                        (max (- bound) (min bound (+ (rec dr j base) (rec dr base k))))))
+        worst (fn [k] (reduce min Double/POSITIVE_INFINITY (for [j ks :when (not= j k)] (cmp k j))))
+        lead (apply max-key worst ks)]
+    (into {} (for [k ks] [k (cmp k lead)]))))
 
 (defn- step-posterior [{:keys [models forget cs] :as avg} {:keys [scored] :as p}]
   (if-not cs
@@ -1355,28 +1362,32 @@
           ;; each set of live models' rows, scored together
           groups (group-by live-of scored)
           dm (update-vals (:cs-d avg) #(* forget (double %)))
+          dr (update-vals (:cs-r avg) #(* forget (double %)))
           nm (update-vals (:cs-n avg) #(* forget (double %)))
-          [dm nm] (reduce (fn [[dm nm] [live rs]]
+          [dm dr nm] (reduce (fn [[dm dr nm] [live rs]]
                             (let [ll (update-vals (evidence avg rs) #(* power (double %)))
                                   wsum (reduce + 0.0 (map #(double (or (:w %) 1.0)) rs))
                                   lv (vec (filter live ks))]
-                              (reduce (fn [[dm nm] [j k]]
-                                        (let [[a b :as pk] (pair-key j k)]
-                                          [(update dm pk (fnil + 0.0) (- (double (ll a)) (double (ll b))))
+                              (reduce (fn [[dm dr nm] [j k]]
+                                        (let [[a b :as pk] (pair-key j k)
+                                              x (- (double (ll a)) (double (ll b)))]
+                                          [(update dm pk (fnil + 0.0) x)
+                                           (update dr pk (fnil + 0.0) x)
                                            (update nm pk (fnil + 0.0) wsum)]))
-                                      [dm nm]
+                                      [dm dr nm]
                                       (for [i (range (count lv)) j (range (inc i) (count lv))] [(lv i) (lv j)]))))
-                          [dm nm] groups)
+                          [dm dr nm] groups)
           ;; bnm-57e: the floor bounds each pair's record, as the posterior's
-          ;; per-period floor bounds a deficit (equal priors): log(n / 1e-6)
+          ;; per-period floor bounds a deficit (equal priors): log(n / 1e-6);
+          ;; the raw records are kept for paths through the base
           bound (Math/log (/ (count ks) 1e-6))
           dm (update-vals dm #(max (- bound) (min bound (double %))))
           all-live (and (:cs-all-live avg) (every? #(= all-ks (live-of %)) scored))
           out (step-posterior* avg p)
-          out (assoc out :cs-d dm :cs-n nm :cs-all-live all-live)]
+          out (assoc out :cs-d dm :cs-r dr :cs-n nm :cs-all-live all-live)]
       (if all-live
         out
-        (let [s (cs-leader-scores ks (:base cs) dm nm)
+        (let [s (cs-leader-scores ks (:base cs) dm dr nm bound)
               prior (or (:prior avg) (zipmap ks (repeat (/ 1.0 (count ks)))))
               lw (into {} (for [k ks] [k (+ (Math/log (double (prior k))) (double (s k)))]))
               top (apply max (vals lw))
