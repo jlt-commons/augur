@@ -134,3 +134,43 @@
       (is (= {:max-keys 1 :keys 2} (:data (thrown-by #(cal/learn full [] (assoc opts :max-keys 1)))))))
     (testing "an empty batch under a cap of 1 is fine"
       (is (= {} (cal/learn nil [] (assoc opts :max-keys 1)))))))
+
+(def ^:private overconfident
+  "A table whose well-seen bins come true at half their raw probability,
+  with a thin bin above them: 3 forecasts near 0.45, none come true."
+  (let [edges (:edges cal/defaults)
+        bins (count edges)
+        center (fn [i] (/ (+ (if (zero? i) 0.0 (nth edges (dec i))) (nth edges i)) 2.0))
+        n (assoc (vec (repeat bins 0.0)) 3 200.0 4 200.0 5 200.0 6 200.0 7 3.0)]
+    {:k {:pos (vec (for [i (range bins)] (if (< 2 i 7) (* 0.5 (center i) (nth n i)) 0.0)))
+         :n n}}))
+
+(deftest the-default-prior-is-the-raw-probability
+  ;; the option leaves every existing caller's numbers as they were
+  (doseq [p [0.03 0.12 0.25 0.35 0.45 0.55 0.9]]
+    (is (= (cal/calibrate overconfident :k p cal/defaults)
+           (cal/calibrate overconfident :k p (assoc cal/defaults :prior :raw))))))
+
+(deftest a-thin-bin-borrows-its-populated-neighbours-calibration
+  (let [nb (assoc cal/defaults :prior :neighbour)
+        raw (cal/calibrate overconfident :k 0.45 cal/defaults)
+        borrowed (cal/calibrate overconfident :k 0.45 nb)]
+    (testing "on the raw prior the thin bin keeps most of the raw probability"
+      (is (< 0.3 raw)))
+    (testing "on the neighbour prior it is shrunk toward half, as the bins below come true"
+      (is (< borrowed 0.25))
+      (is (< borrowed raw)))
+    (testing "a well-seen bin is its own evidence either way, up to pooling with a thin one above"
+      (is (close? (cal/calibrate overconfident :k 0.35 cal/defaults) (cal/calibrate overconfident :k 0.35 nb) 0.01)))
+    (testing "still nondecreasing across the bins"
+      ;; at the bins' centres; within a bin's edges the raw prior moves with
+      ;; p on either prior, which is not this option's to change
+      (let [edges (:edges cal/defaults)
+            ps (for [i (range (count edges))] (/ (+ (if (zero? i) 0.0 (nth edges (dec i))) (nth edges i)) 2.0))
+            qs (map #(cal/calibrate overconfident :k % nb) ps)]
+        (is (every? (fn [[a b]] (<= a (+ b 1e-12))) (partition 2 1 qs)))))
+    (testing "with no populated bin there is nothing to borrow: the raw prior"
+      (let [thin {:k {:pos (vec (repeat 14 0.0)) :n (assoc (vec (repeat 14 0.0)) 7 3.0)}}]
+        (is (= (cal/calibrate thin :k 0.45 cal/defaults) (cal/calibrate thin :k 0.45 nb)))))
+    (testing "an unseen key passes through"
+      (is (= 0.45 (cal/calibrate overconfident :other 0.45 nb))))))

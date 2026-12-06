@@ -17,7 +17,10 @@
     :shrink    pseudo-observations at the raw probability each bin starts with
     :forget    the discount applied to old counts each time a batch is learned
     :max-keys  the keys `learn` may hold in a table, a positive integer: a
-               batch whose new keys would take it past that is refused")
+               batch whose new keys would take it past that is refused
+    :prior     what a bin is shrunk toward (calibrate): :raw, the default,
+               or :neighbour; and :populated, the forecasts a bin needs to
+               lend its calibration under :neighbour (default :shrink)")
 
 (def defaults
   "The values bayesian-news-model uses: for reference, not applied."
@@ -68,17 +71,42 @@
   (let [lo (if (zero? i) 0.0 (nth edges (dec i)))]
     (/ (+ lo (nth edges i)) 2.0)))
 
+(defn- neighbour-ratios
+  "Each bin's ratio of observed rate to raw probability, borrowed from the
+  nearest bin that has seen at least `populated` (the nearer below on a
+  tie) when it has seen less itself; nil when no bin has."
+  [edges pos n populated]
+  (let [k (count edges)
+        own (vec (for [i (range k)]
+                   (when (>= (nth n i) populated)
+                     (/ (/ (nth pos i) (nth n i)) (bin-center edges i)))))
+        seen (keep-indexed (fn [i r] (when r i)) own)]
+    (when (seq seen)
+      (vec (for [i (range k)]
+             (or (nth own i)
+                 (nth own (apply min-key #(+ (* 2 (Math/abs (long (- % i)))) (if (< % i) 0 1)) seen))))))))
+
 (defn calibrate
   "The calibrated probability for raw `p` under key `k` of table `cal`: each
-  bin's observed rate shrunk toward its raw probability (`p` itself for p's
-  bin), then made nondecreasing across bins by pooling adjacent violators,
-  so a higher forecast is never calibrated lower. `p` itself for a key not
-  in the table."
-  [cal k p {:keys [edges shrink]}]
+  bin's observed rate shrunk toward a prior (`p` itself for p's bin), then
+  made nondecreasing across bins by pooling adjacent violators, so a higher
+  forecast is never calibrated lower. `p` itself for a key not in the
+  table.
+
+  The prior is :prior in the options. :raw, the default, is the raw
+  probability. :neighbour is the raw probability scaled by how the nearest
+  bin that has seen at least :populated forecasts (default :shrink) came
+  true against its own, for a bin that has seen fewer: a raw probability
+  the key rarely gives then borrows the calibration of those it often
+  gives, not the raw value's. With no such bin it is the raw probability."
+  [cal k p {:keys [edges shrink prior populated] :or {prior :raw}}]
   (if-let [{:keys [pos n]} (get cal k)]
     (let [b (bin-of edges p)
           raw (fn [i] (if (= i b) p (bin-center edges i)))
-          est (mapv (fn [i] (/ (+ (nth pos i) (* shrink (raw i))) (+ (nth n i) shrink))) (range (count edges)))
+          ratios (when (= prior :neighbour) (neighbour-ratios edges pos n (or populated shrink)))
+          thin? (fn [i] (< (nth n i) (or populated shrink)))
+          target (fn [i] (if (and ratios (thin? i)) (min 1.0 (* (raw i) (nth ratios i))) (raw i)))
+          est (mapv (fn [i] (/ (+ (nth pos i) (* shrink (target i))) (+ (nth n i) shrink))) (range (count edges)))
           ws (mapv #(+ % shrink) n)]
       (nth (isotonic est ws) b))
     p))
